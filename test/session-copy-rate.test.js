@@ -27,17 +27,25 @@ test('async copy byte count reports published payloads before returning', async 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wd-copy-rate-async-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const write = (id, name, bytes) => { const file = path.join(root, 'tasks', id, name); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, bytes); };
-  write('a', 'changed.bin', Buffer.alloc(1024 * 1024, 'a'));
+  const size = 4 * 1024 * 1024;
+  write('a', 'changed.bin', Buffer.alloc(size, 'a'));
   write('b', 'changed.bin', Buffer.from('old'));
   const source = await readSnapshotAsync(root, 'a', ['a', 'b']);
   const target = await readSnapshotAsync(root, 'b', ['a', 'b']);
   const progress = [];
+  const transfer = [];
   const result = await applySnapshotAsync(source, target, {
     backupRoot: path.join(root, 'backups'),
     onProgress: event => progress.push(event.bytes),
+    onTransferProgress: event => {
+      transfer.push(event);
+      assert.equal(fs.statSync(path.join(root, 'tasks', 'b', 'changed.bin')).size, 3, 'staging must not replace the live file');
+    },
   });
-  assert.deepEqual(progress, [1024 * 1024]);
-  assert.equal(result.copiedBytes, 1024 * 1024);
+  assert.deepEqual(progress, [size]);
+  assert.equal(result.copiedBytes, size);
+  assert.ok(transfer.some(event => event.bytes > 0 && event.bytes < size), 'a single large file reports progress before it is published');
+  assert.deepEqual(transfer.at(-1), { bytes: size, totalBytes: size });
 });
 
 test('public copy rate excludes queue time, updates during work and freezes after completion', () => {
@@ -54,20 +62,37 @@ test('public copy rate excludes queue time, updates during work and freezes afte
   assert.equal(ctx.publicAutoCopyJob({ status: 'queued', copiedBytes: 0 }).averageBytesPerSecond, null);
 });
 
-test('copy notice omits transfer byte details', () => {
+test('copy notice uses current transfer bytes and keeps the bar below 100 until completion', () => {
   const source = fs.readFileSync(path.join(__dirname, '../scripts/inject.js'), 'utf8');
   assert.match(source, /node\.hidden = !groups\.copied\.length && !groups\.failed\.length/);
   assert.match(source, /actions\.hidden = active \|\| !\(noticeGroups && \(noticeGroups\.copied\.length \|\| noticeGroups\.failed\.length\)\)/);
   assert.match(source, /wbs-session-copy-summary-label\{[^}]*margin:3px 0 2px[^}]*border-radius:999px/);
   assert.match(source, /wbs-session-copy-notice\.is-done \.wbs-session-copy-fill\{background:var\(--wb-button-primary-bg,#1f1f1f\)\}/);
   assert.doesNotMatch(source, /active \? '已处理 ' \+ processed \+ ' 个候选会话'/);
-  const ctx = {};
+  const ctx = { WBS_LANGUAGE: 'zh-CN', wbsTranslateString: key => key };
   vm.runInNewContext(source.slice(source.indexOf('    function sessionCopyItemFailed('), source.indexOf('    function showSessionCopyDetails(')), ctx);
   assert.equal(typeof ctx.sessionCopyTransferText, 'function');
   assert.equal(ctx.sessionCopyTransferText({}), '');
   assert.equal(ctx.sessionCopyTransferText({ processedBytes: 1024 ** 2 * 3, copiedBytes: 1024 ** 2 * 1.5, totalBytes: 1024 ** 2 * 8, averageBytesPerSecond: 1024 ** 2 * 1.5 }), '');
   assert.equal(ctx.sessionCopyTransferText({ processedBytes: 0, copiedBytes: 0, totalBytes: 0, averageBytesPerSecond: 0 }), '');
   assert.equal(ctx.sessionCopyTransferText({ processedBytes: 0, averageBytesPerSecond: null }), '');
+  const job = { status: 'running', total: 1, processed: 0, transfer: { bytes: 2 * 1024 ** 2, totalBytes: 4 * 1024 ** 2, sessionFraction: 0.5 } };
+  assert.equal(ctx.sessionCopyTransferText(job), '2.0 MB / 4.0 MB');
+  const fill = { style: {} };
+  const track = {
+    classList: { toggle(name, value) { track.indeterminate = value; } },
+    setAttribute(name, value) { track[name] = value; },
+    removeAttribute(name) { delete track[name]; },
+  };
+  ctx.renderSessionCopyTrack(track, fill, { ...job, transfer: null }, '正在同步会话', '');
+  assert.equal(track.indeterminate, true);
+  assert.equal(track['aria-valuenow'], undefined);
+  ctx.renderSessionCopyTrack(track, fill, job, '正在同步会话', ctx.sessionCopyTransferText(job));
+  assert.equal(track.indeterminate, false);
+  assert.equal(fill.style.width, '50%');
+  assert.match(track['aria-valuetext'], /2\.0 MB \/ 4\.0 MB/);
+  ctx.renderSessionCopyTrack(track, fill, { ...job, transfer: { bytes: 4, totalBytes: 4, sessionFraction: 1 } }, '正在同步会话', '');
+  assert.equal(track['aria-valuenow'], '99');
 });
 
 test('copy notice groups copied and failed titles with counts and skips skipped rows', () => {

@@ -1,6 +1,9 @@
 'use strict';
 
 const { spawn } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
+const fs = require('node:fs/promises');
+const path = require('node:path');
 
 const JS_SAFE_INTEGER_MIN = BigInt(Number.MIN_SAFE_INTEGER);
 const JS_SAFE_INTEGER_MAX = BigInt(Number.MAX_SAFE_INTEGER);
@@ -335,11 +338,11 @@ function bindCliSql(sql, params = []) {
   return output;
 }
 
-function runCli(command, args, input) {
+function runCli(command, args, input, { cwd, timeoutMs } = {}) {
   return new Promise((resolve, reject) => {
     let child;
     try {
-      child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, cwd });
     } catch (error) {
       reject(new Error(`sqlite3 CLI 不可用: ${error.message}`));
       return;
@@ -348,9 +351,15 @@ function runCli(command, args, input) {
     let stderr = '';
     let stdinError = null;
     let settled = false;
+    let timedOut = false;
+    const timer = timeoutMs && setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, timeoutMs);
     const settle = (error, value) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       if (error) reject(error);
       else resolve(value);
     };
@@ -366,6 +375,7 @@ function runCli(command, args, input) {
     });
     child.once('close', (code) => {
       if (settled) return;
+      if (timedOut) return settle(new Error('会话数据库备份超时'));
       if (code !== 0) {
         const detail = String(stderr || stdout).trim().slice(0, 500);
         if (/(?:unknown|unrecognized|bad) option.*json|unknown command.*json/i.test(detail)) {
@@ -390,6 +400,61 @@ function runCli(command, args, input) {
   });
 }
 
+const SESSION_DELETE_BACKUP_FILE = /^workbuddy-\d{8}T\d{9}Z-\d+-sessions-[a-f0-9-]{36}\.db$/;
+const SESSION_DELETE_BACKUP_TIMEOUT_MS = 30_000;
+
+async function takeNativeSessionSnapshot(source, destination) {
+  const { DatabaseSync, backup } = require('node:sqlite');
+  const reader = new DatabaseSync(source, { readOnly: true });
+  try {
+    // Pin the read transaction so client writes cannot restart the backup.
+    reader.exec('BEGIN');
+    reader.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
+    await backup(reader, destination);
+  } finally { reader.close(); }
+  const snapshot = new DatabaseSync(destination);
+  try {
+    if (snapshot.prepare('PRAGMA journal_mode=DELETE').get().journal_mode !== 'delete') {
+      throw new Error('Could not finalize the standalone database snapshot');
+    }
+  } finally { snapshot.close(); }
+}
+
+async function saveSessionDeleteBackup(dataDir, profileId, count, takeSnapshot) {
+  if (!['workbuddy-cn', 'workbuddy-ai'].includes(profileId) || !Number.isSafeInteger(count) || count < 1) {
+    throw new Error('无效的会话删除备份范围');
+  }
+  // The configured data root can itself be a junction. Its managed children
+  // must be real directories before writing or pruning database snapshots.
+  let destination = await fs.realpath(dataDir);
+  for (const segment of ['session-delete-backups', profileId]) {
+    destination = path.join(destination, segment);
+    try { await fs.mkdir(destination, { mode: 0o700 }); }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
+    if (!(await fs.lstat(destination)).isDirectory()) throw new Error('会话数据库备份目录无效');
+  }
+  const staging = await fs.mkdtemp(path.join(destination, '.pending-'));
+  const stagedFile = path.join(staging, 'snapshot.db');
+  const stamp = new Date().toISOString().replace(/[-:.]/g, '');
+  const filename = 'workbuddy-' + stamp + '-' + count + '-sessions-' + randomUUID() + '.db';
+  try {
+    await takeSnapshot(stagedFile, staging);
+    await fs.chmod(stagedFile, 0o600);
+    await fs.rename(stagedFile, path.join(destination, filename));
+  } finally {
+    await fs.rm(staging, { recursive: true, force: true }).catch(() => {});
+  }
+  // Rotate only published snapshots after a replacement has been saved.
+  // A cleanup failure does not make the newly published snapshot unusable.
+  try {
+    const older = (await fs.readdir(destination, { withFileTypes: true }))
+      .filter(entry => entry.isFile() && entry.name !== filename && SESSION_DELETE_BACKUP_FILE.test(entry.name))
+      .map(entry => entry.name).sort().reverse();
+    for (const name of older.slice(2)) await fs.unlink(path.join(destination, name));
+    return { rotationFailed: false };
+  } catch (_) { return { rotationFailed: true }; }
+}
+
 function createSessionDb(options = {}) {
   const dbPath = String(options.dbPath || '');
   if (!dbPath) throw new Error('缺少 sqlite 数据库路径');
@@ -398,14 +463,57 @@ function createSessionDb(options = {}) {
     : (Object.prototype.hasOwnProperty.call(options, 'nodeSqlite') ? options.nodeSqlite : loadNodeSqlite());
   const sqliteCommand = options.sqliteCommand || process.env.WORKDADDY_SQLITE3 || 'sqlite3';
 
+  async function checkedDbPath() {
+    if (!options.managedRoot) return dbPath;
+    const root = path.resolve(options.managedRoot);
+    const relative = path.relative(root, dbPath);
+    if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
+      throw new Error('会话数据库路径超出 WorkBuddy 数据目录');
+    }
+    let current = root;
+    for (const segment of ['', ...relative.split(path.sep)]) {
+      current = path.join(current, segment);
+      try {
+        if ((await fs.lstat(current)).isSymbolicLink()) throw new Error('会话数据库路径包含符号链接');
+      } catch (error) {
+        if (error.code === 'ENOENT') break;
+        throw error;
+      }
+    }
+    return dbPath;
+  }
+
+  async function backupBeforeDelete(dataDir, profileId, count) {
+    const source = await checkedDbPath();
+    return saveSessionDeleteBackup(dataDir, profileId, count, async (stagedFile, staging) => {
+      const timeoutMs = SESSION_DELETE_BACKUP_TIMEOUT_MS;
+      if (sqliteModule && typeof sqliteModule.backup === 'function') {
+        // A hung SQLite backup can be stopped without blocking the daemon or
+        // leaving a native worker writing to the staged file after cleanup.
+        const script = '(' + takeNativeSessionSnapshot.toString() + ')(...process.argv.slice(1))' +
+          '.catch(() => { process.exitCode = 1; })';
+        await runCli(process.execPath, ['-e', script, '--', path.resolve(source), stagedFile], '', { timeoutMs });
+        return;
+      }
+      // Pass a fixed dot-command basename in the private staging directory.
+      // Configured paths and filenames never become sqlite shell syntax.
+      const command = /[\\/]/.test(sqliteCommand) ? path.resolve(sqliteCommand) : sqliteCommand;
+      await runCli(command, ['-bail', '-readonly', path.resolve(source)],
+        'BEGIN;\nSELECT 1 FROM sqlite_schema LIMIT 1;\n.backup snapshot.db\n', { cwd: staging, timeoutMs });
+      const journalMode = await runCli(sqliteCommand, ['-bail', stagedFile], 'PRAGMA journal_mode=DELETE;\n', { timeoutMs });
+      if (journalMode.trim() !== 'delete') throw new Error('无法生成独立的会话数据库快照');
+    });
+  }
+
   if (sqliteModule && typeof sqliteModule.DatabaseSync === 'function') {
     return {
       backend: 'node:sqlite',
+      backupBeforeDelete,
       async all(sql, params = []) {
         const values = normalizeParameters(sql, params);
         let db;
         try {
-          db = new sqliteModule.DatabaseSync(dbPath, { readOnly: true });
+          db = new sqliteModule.DatabaseSync(await checkedDbPath(), { readOnly: true });
           return db.prepare(sql).all(...values).map((row) => Object.fromEntries(Object.entries(row)));
         } catch (error) {
           throw new Error(`sqlite 查询失败: ${error.message}`);
@@ -417,7 +525,7 @@ function createSessionDb(options = {}) {
         const values = normalizeParameters(sql, params);
         let db;
         try {
-          db = new sqliteModule.DatabaseSync(dbPath);
+          db = new sqliteModule.DatabaseSync(await checkedDbPath());
           const result = db.prepare(sql).run(...values);
           return { changes: Number(result.changes), lastInsertRowid: result.lastInsertRowid };
         } catch (error) {
@@ -430,7 +538,7 @@ function createSessionDb(options = {}) {
         const preparedStatements = normalizeTransactionStatements(statements);
         let db;
         try {
-          db = new sqliteModule.DatabaseSync(dbPath);
+          db = new sqliteModule.DatabaseSync(await checkedDbPath());
           db.exec('BEGIN IMMEDIATE');
           const results = preparedStatements.map((statement) => {
             const result = db.prepare(statement.sql).run(...statement.params);
@@ -479,9 +587,10 @@ function createSessionDb(options = {}) {
 
   return {
     backend: 'sqlite3-cli',
+    backupBeforeDelete,
     async all(sql, params = []) {
       const compiled = bindCliSql(sql, params);
-      const stdout = await runCli(sqliteCommand, ['-readonly', '-json', dbPath], `${compiled}\n`);
+      const stdout = await runCli(sqliteCommand, ['-readonly', '-json', await checkedDbPath()], `${compiled}\n`);
       if (!stdout.trim()) return [];
       try {
         const rows = JSON.parse(stdout);
@@ -493,7 +602,7 @@ function createSessionDb(options = {}) {
     },
     async run(sql, params = []) {
       const compiled = bindCliSql(sql, params);
-      await runCli(sqliteCommand, [dbPath], `${compiled}\n`);
+      await runCli(sqliteCommand, [await checkedDbPath()], `${compiled}\n`);
       return { changes: null, lastInsertRowid: null };
     },
     async transaction(statements) {
@@ -502,7 +611,7 @@ function createSessionDb(options = {}) {
         const compiled = bindCliSql(statement.sql, statement.params);
         return statement.hasTrailingSemicolon ? compiled : compiled + '\n;';
       }).join('\n');
-      await runCli(sqliteCommand, ['-bail', dbPath], `BEGIN IMMEDIATE;\n${sql}\nCOMMIT;\n`);
+      await runCli(sqliteCommand, ['-bail', await checkedDbPath()], `BEGIN IMMEDIATE;\n${sql}\nCOMMIT;\n`);
       return preparedStatements.map(() => ({ changes: null, lastInsertRowid: null }));
     },
   };

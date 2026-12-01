@@ -46,8 +46,8 @@ test('Windows standard relaunch falls back to the Explorer Shell object by execu
 
 test('Windows watchdog uses an OS-managed profile lock and keeps restart backoff', () => {
   const watchdog = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'watchdog.js'), 'utf8');
-  assert.match(watchdog, /net\.createServer\(\)/);
-  assert.match(watchdog, /'workbuddy-cn':47932,'workbuddy-ai':47933,'codebuddy-cn':47934,'codebuddy-intl':47935/);
+  assert.match(watchdog, /net\.createServer\(socket => socket\.destroy\(\)\)/);
+  assert.match(watchdog, /WorkDaddy-watchdog-\$\{PROFILE.id\}/);
   assert.match(watchdog, /exclusive:\s*true/);
   assert.match(watchdog, /restartDelay = Math\.min\(restartDelay \* 2, 60000\)/);
   assert.doesNotMatch(watchdog, /pending\.json|updateProcessIsActive|powershell|Get-CimInstance|taskkill/i);

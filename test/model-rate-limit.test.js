@@ -252,6 +252,9 @@ test('account limit UI distinguishes usage limits from frequency limits', () => 
     assert.match(html, /预计恢复/);
     assert.match(html, /预计解封/);
   }
+  assert.match(summary, /<b class="wbs-model-rate-limit-model">Frequency Model<\/b><span>频率限制<\/span><div class="wbs-model-rate-limit-summary-reset"><span class="wbs-model-rate-limit-reset-label">预计解封：<\/span><b class="wbs-model-rate-limit-reset">2026-11-03 12:00:00（10 分钟后）<\/b><\/div>/);
+  assert.match(summary, /<div class="wbs-model-rate-limit-summary-reset"><span class="wbs-model-rate-limit-reset-label">预计恢复：<\/span><b class="wbs-model-rate-limit-reset">时间未知<\/b><\/div>/);
+  assert.match(source, /\.wbs-model-rate-limit-summary-reset\{[^}]*grid-column:1\/-1;[^}]*flex-wrap:wrap/);
 });
 
 test('renderer cap cleanup calls the native timer API with a valid receiver', () => {

@@ -1588,8 +1588,9 @@ test('session summary counts effective sessions and models tab only exposes sani
   assert.match(inject, /function activeAutoCopyCount\(\)/);
   assert.match(inject, /wbs-sess-summary-tag/);
   assert.match(inject, /data-tab="models"/);
-  assert.match(inject, /data-model-tab="official"/);
-  assert.match(inject, /data-model-tab="mine"/);
+  assert.doesNotMatch(inject, /data-model-tab=/);
+  assert.match(daemon, /POST' && p === '\/api\/models\/add'/);
+  assert.match(daemon, /POST' && p === '\/api\/models\/test-draft'/);
   assert.match(daemon, /GET' && p === '\/api\/models'/);
   assert.match(daemon, /POST' && p === '\/api\/models\/import'/);
   assert.match(daemon, /listInstalledModelSources/);
@@ -1628,8 +1629,19 @@ test('session summary counts effective sessions and models tab only exposes sani
   assert.match(read('lib.js'), /groups\.get\(key\)\.items\.push/);
   assert.match(read('lib.js'), /\['id', 'name', 'url', 'apiKey'\]/);
   assert.match(inject, /小贴士.*解决 WorkBuddy 不支持多个同名模型的问题/);
-  assert.match(inject, /data-model-tab="official">当前模型/);
-  assert.match(inject, /data-model-tab="mine">备选模型/);
+  assert.match(inject, /id="wbs-model-open-add"[^>]*>\+ 添加模型/);
+  assert.match(inject, /id="wbs-model-open-backups"[^>]*>备选模型/);
+  const modelPane = inject.slice(inject.indexOf('    function buildModelsPane()'), inject.indexOf('    // 前端脱敏'));
+  assert.match(modelPane, /wbs-model-toolbar[\s\S]*modelBatchControls\(\)[\s\S]*role="group"[^>]*aria-label="导入模型"[\s\S]*wbs-model-open-backups/);
+  assert.match(inject, /id="wbs-model-backups"[^>]*>.*role="dialog"/);
+  assert.doesNotMatch(inject, /id="wbs-model-nagora"/);
+  const addForm = modelPane.slice(modelPane.indexOf('id="wbs-model-add"'), modelPane.indexOf('id="wbs-model-edit"'));
+  assert.match(addForm, /data-model-presets[\s\S]*data-model-form-title[^>]*>自定义模型/);
+  assert.match(addForm, /<button[^>]*type="button"[^>]*data-model-use-custom/);
+  assert.doesNotMatch(addForm, /type="radio"/);
+  assert.match(inject, /<span>模型<\/span><input name="id"[^>]*placeholder="例如 deepseek-v4\.1-flash"/);
+  assert.match(inject, /modelKeyToggleHtml\('wbs-model-add-eye'\)/);
+  assert.doesNotMatch(inject, /wbs-model-advanced/);
   assert.match(inject, /data-model-import=/);
   assert.match(inject, /\/api\/models\/import/);
   assert.match(inject, /workdaddy:accounts-updated/);
@@ -1646,4 +1658,39 @@ test('session summary counts effective sessions and models tab only exposes sani
   assert.doesNotMatch(inject, /不修改时保持原 API Key/);
   assert.match(inject, /height:650px/);
   assert.doesNotMatch(inject, /模型备份保存在 WorkDaddy 本地目录/);
+});
+
+test('managed ads keep a single banner, render brand rows and share model recommendations in both entry points', () => {
+  const inject = read('inject.js');
+  const about = inject.slice(inject.indexOf('    function syncAboutAds()'), inject.indexOf('    function modelBatchControls()'));
+  assert.match(inject, /aboutPane\.innerHTML\s*=\s*'<section class="wbs-about-sponsors"/);
+  assert.match(about, /sponsorAds\('about-banner'\)\[0\][\s\S]*wbs-about-sponsor-art[^>]*escAttr\(banner\.image\)[\s\S]*wbs-about-sponsor-list/);
+  const preset = inject.slice(inject.indexOf('    function syncModelPresetAds()'), inject.indexOf('    function syncAboutAds()'));
+  assert.match(preset, /sponsorAds\('model-recommendations'\)[\s\S]*ads\.map/);
+  assert.match(inject, /\.wbs-about-sponsor-art\{[^}]*margin-inline:auto[^}]*object-fit:contain[^}]*object-position:center/);
+  assert.match(inject, /WBS_SPONSOR_OFFER = '新用户注册送 30 元额度'/);
+  assert.match(inject, /WBS_SPONSOR_OFFER_SHORT = '注册送 30 元额度'/);
+  assert.match(inject, /@container wbs-sponsor-copy \(max-width:[^)]*\)[^']*wbs-sponsor-offer-short\{display:block\}/);
+  const picker = inject.slice(inject.indexOf('    function installModelPickerAds()'), inject.indexOf('    function modelDetailsHtml('));
+  assert.match(picker, /:is\(\.wb-home-composer,\.cr-input-box\) \.cr-model-selector__trigger/);
+  assert.match(picker, /getAttribute\('aria-controls'\)/);
+  assert.match(picker, /wbs-sponsor-ad-flat wbs-model-picker-ad/);
+  assert.match(picker, /sponsorAds\('model-recommendations'\)[\s\S]*ads\.forEach/);
+  assert.match(picker, /button\.setAttribute\('aria-label', '添加模型 · ' \+ ad\.brand\)/);
+  assert.match(picker, /sponsorAdCopy\(ad, '添加模型', 'M12 5v14M5 12h14'\)/);
+  assert.match(about, /wbs-about-sponsor-list.*listing\.map[\s\S]*wbs-sponsor-ad-flat/);
+  assert.match(inject, /\.wbs-sponsor-ad-flat\{[^}]*border:0[^}]*background:transparent/);
+  assert.match(picker, /switchTab\('models'\);\s*openModelAdd\(ad\);/);
+  assert.match(picker, /menu\.appendChild\(footer\)/);
+  assert.match(inject, /WBS_NAGORA_URL = 'https:\/\/nagora\.ai\/'/);
+  assert.match(inject, /if \(!result\.managed\) return;\s*sponsorSlots = result\.slots;/);
+  assert.match(inject, /setBuildInterval\(loadSponsorAds, 60 \* 60 \* 1000\)/);
+  assert.match(read('build-mac-dmg.sh'), /for f in [^\n]*sponsor-cache\.js/);
+});
+
+test('ads are temporarily hidden and their refresh does not start', () => {
+  const inject = read('inject.js');
+  assert.match(inject, /var WBS_SPONSOR_ADS_ENABLED = false;/);
+  assert.match(inject, /var sponsorSlots = WBS_SPONSOR_ADS_ENABLED \? \{[^}]*[\s\S]*?\} : \{\};/);
+  assert.match(inject, /if \(WBS_SPONSOR_ADS_ENABLED\) \{\s*installModelPickerAds\(\);\s*loadSponsorAds\(\);\s*setBuildInterval\(loadSponsorAds,[^\n]+\n\s*\}/);
 });

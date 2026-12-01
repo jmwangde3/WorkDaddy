@@ -122,3 +122,17 @@ test('unchanged background snapshots do not replace the session DOM', async () =
   assert.equal(h.renders(), 0);
   assert.equal(h.list.innerHTML, 'existing rows');
 });
+
+test('changing only the workspace name refreshes the session list', async () => {
+  const h = harness();
+  h.ctx.sessionsState.list[0].workspaceDisplayName = '原名称';
+  h.ctx.sessionsState.totalBytes = 3;
+  h.ctx.sessionsState.autoCopy = null;
+  h.ctx.sessionsState.autoCopyAll = false;
+  const run = h.ctx.refreshSessionsSilently();
+  h.requests[0].resolve({ sessions: [{ id: 'old', workspaceDisplayName: '工程' }], totalBytes: 3, autoCopy: null, autoCopyAll: false });
+  await run;
+  assert.equal(h.ctx.sessionsState.list[0].workspaceDisplayName, '工程');
+  assert.equal(h.renders(), 1);
+  assert.equal(h.list.scrollTop, 12);
+});

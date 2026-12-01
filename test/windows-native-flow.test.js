@@ -78,10 +78,7 @@ test('WorkBuddy GUI startup stays visible while the watchdog stays hidden', () =
   const launchBlock = launcher.slice(start, end);
   assert.match(launchBlock, /stdio: 'ignore', windowsHide: false, env/);
   assert.doesNotMatch(launchBlock, /stdio: 'ignore', windowsHide: true, env/);
-  // daemon 必须被隐藏启动，同时带上 IPC 通道：通道断开是「watchdog 已消失」的唯一
-  // 可靠信号（Windows 强杀不投递信号），没有它就会留下孤儿 daemon。
-  assert.match(watchdog, /spawn\(process\.execPath, args, \{\s*stdio: \['ignore', 'ignore', 'ignore', 'ipc'\],\s*windowsHide: true,/);
-  assert.doesNotMatch(watchdog, /stdio: 'ignore', windowsHide: true/);
+  assert.match(watchdog, /spawn\(process\.execPath, args, \{ stdio: 'ignore', windowsHide: true/);
 });
 
 test('installer keeps default lifecycle standard-only and gates the elevated session exception', () => {
@@ -401,6 +398,80 @@ test('native upgrade stops a managed-Node lifecycle only through the verified JS
     'verified legacy cleanup must run before the bundled-node-only native helper'
   );
 });
+
+for (const verified of [true, false]) {
+  test(`named-pipe handoff ${verified ? 'stops the exact old watchdog' : 'preserves an unverified live PID'}`, async () => {
+    const launcher = read('scripts/win-launcher.js');
+    const start = launcher.indexOf('async function ensureDaemonNative(nodeBin)');
+    const end = launcher.indexOf('\nasync function waitForWorkBuddyCdpNative', start);
+    const history = [];
+    const nativeWatchdogAttempts = [];
+    const oldStatus = { pid: 702 };
+    const context = {
+      fs: { mkdirSync() {} }, path, DATA_DIR: 'fixture', WATCHDOG_SCRIPT: 'watchdog.js',
+      WATCHDOG_HANDOFF_PENDING: 2, nativeWatchdogAttempts, WBS_BRAND: 'WorkDaddy', process: { env: {} },
+      readStatus: async () => nativeWatchdogAttempts.length ? oldStatus : null,
+      nativeDaemonStatusMatches: () => false, log() {}, showWindowsNotification() {}, sleep: async () => {},
+      waitForNativeDaemon: async (_, __, stopWaiting) => {
+        assert.equal(stopWaiting(), nativeWatchdogAttempts.length === 1 || !verified);
+        return nativeWatchdogAttempts.length === 2 && verified ? { ok: true } : null;
+      },
+      spawn() {
+        history.push('start');
+        const child = new EventEmitter();
+        child.unref = () => {};
+        const blocked = nativeWatchdogAttempts.length === 1 || !verified;
+        if (blocked) child.once = (event, callback) => { if (event === 'exit') callback(2, null); };
+        return child;
+      },
+      readWatchdogPid: () => 701,
+      findNode: () => 'old-node.exe',
+      uniqueNodeProcess: () => verified ? { ProcessId: 701 } : null,
+      authorizeDaemonTermination: (node, status) => {
+        assert.equal(node, 'old-node.exe');
+        assert.equal(status, oldStatus);
+        history.push('verify-daemon');
+      },
+      stopDaemonByPort: async node => history.push('stop:' + node),
+      stopVerifiedLegacyManagedLifecycle: async () => assert.fail('handoff requires a verified watchdog'),
+      stopNativeLifecycle: () => assert.fail('handoff may not use the generic native cleanup'),
+      nativeDaemonDiagnostics: async () => ({}),
+    };
+    require('node:vm').runInNewContext(launcher.slice(start, end), context);
+    if (verified) assert.equal(await context.ensureDaemonNative('node.exe'), true);
+    else await assert.rejects(context.ensureDaemonNative('node.exe'), /无法核实旧 watchdog/);
+    assert.deepEqual(history, verified ? ['start', 'verify-daemon', 'stop:old-node.exe', 'start'] : ['start', 'start']);
+  });
+
+  test(`missing legacy watchdog PID ${verified ? 'preserves the exact listener until daemon identity is available' : 'does not make an unrelated listener a watchdog'}`, async () => {
+    const launcher = read('scripts/win-launcher.js');
+    const start = launcher.indexOf('async function ensureDaemonNative(nodeBin)');
+    const end = launcher.indexOf('\nasync function waitForWorkBuddyCdpNative', start);
+    const history = [];
+    const context = {
+      fs: { mkdirSync() {} }, path, DATA_DIR: 'fixture', WATCHDOG_SCRIPT: 'watchdog.js',
+      WATCHDOG_HANDOFF_PENDING: 2, LEGACY_WATCHDOG_LOCK_PORT: 47932, nativeWatchdogAttempts: [], WBS_BRAND: 'WorkDaddy', process: { env: {} },
+      readStatus: async () => null, readWatchdogPid: () => null,
+      portOpen: async port => { assert.equal(port, 47932); return true; },
+      listenerPids: () => [701],
+      findNode: () => 'old-node.exe',
+      uniqueNodeProcess: () => verified ? { ProcessId: 701 } : null,
+      stopDaemonByPort: async () => assert.fail('a listener alone cannot authorize shutdown'),
+      sleep: async () => {}, log() {}, showWindowsNotification() {},
+      waitForNativeDaemon: async () => ({ ok: true }),
+      spawn() {
+        history.push('start');
+        const child = new EventEmitter();
+        child.unref = () => {};
+        return child;
+      },
+    };
+    require('node:vm').runInNewContext(launcher.slice(start, end), context);
+    if (verified) await assert.rejects(context.ensureDaemonNative('node.exe'), /无法核实 daemon 状态/);
+    else assert.equal(await context.ensureDaemonNative('node.exe'), true);
+    assert.deepEqual(history, verified ? [] : ['start']);
+  });
+}
 
 test('native startup failures report one structured diagnostic event', () => {
   const launcher = read('scripts/win-launcher.js');

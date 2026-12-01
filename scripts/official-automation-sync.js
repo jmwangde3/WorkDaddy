@@ -368,6 +368,17 @@ function createOfficialAutomationSync(options = {}) {
       if (!previous) return false;
       return previous === hashOf.get(key) || previous === legacyOf.get(key);
     };
+    const queriedOwners = new Set(owners);
+    // A missing row is a deletion only if a completed sync observed it and
+    // this query included its owner. Legacy or reserved edges alone are not proof.
+    for (const node of graph.keys()) {
+      if (retired[node]) continue;
+      const row = byNode.get(node);
+      const owner = node.slice(0, node.indexOf(':'));
+      const deleted = row ? row.deleted_at != null : snapshots[node] && queriedOwners.has(owner);
+      if (!deleted) continue;
+      for (const member of componentNodes(graph, node)) retired[member] = true;
+    }
 
     const visited = new Set();
     const groups = [];
@@ -515,7 +526,7 @@ function createOfficialAutomationSync(options = {}) {
           const params = columns.map(c => columnValue(canonical, c));
           if (withSpace) { columns.push('space_id'); params.push(ownerSpace || null); }
           statements.push({
-            sql: `UPDATE automations SET ${columns.map(c => `${c} = ?`).join(', ')} WHERE id = ? AND owner_user_id = ?`,
+            sql: `UPDATE automations SET ${columns.map(c => `${c} = ?`).join(', ')} WHERE id = ? AND owner_user_id = ? AND deleted_at IS NULL`,
             params: [...params, row.id, owner],
           });
           stats.updated++;
@@ -540,7 +551,7 @@ function createOfficialAutomationSync(options = {}) {
     for (const row of rows) {
       if (!nextRetired[nodeKey(row.owner_user_id, row.id)] || !isLive(row)) continue;
       statements.push({
-        sql: 'UPDATE automations SET deleted_at = ? WHERE id = ? AND owner_user_id = ? AND updated_at IS ?',
+        sql: 'UPDATE automations SET deleted_at = ? WHERE id = ? AND owner_user_id = ? AND updated_at IS ? AND deleted_at IS NULL',
         params: [Date.now(), row.id, row.owner_user_id, row.updated_at ?? null],
         guard: true,
       });

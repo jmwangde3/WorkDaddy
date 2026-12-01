@@ -278,6 +278,59 @@ test('delete route refuses while account switching or session copy holds the ope
   assert.match(result.body.error, /会话同步尚未完成/);
 });
 
+test('failed pre-delete backup stops all writes until the same range is explicitly confirmed', async () => {
+  const source = fs.readFileSync(daemonPath, 'utf8');
+  const start = source.indexOf("  if (req.method === 'POST' && p === '/api/sessions/delete')");
+  const end = source.indexOf('  // 恢复会话：', start);
+  const events = [];
+  let body = { ids: ['session'], preview: true };
+  let userId = 'source';
+  const ctx = vm.createContext({
+    assertSessionAccountIdentity, codeBuddyFiles: null, SESSION_DELETE_BACKUP_KEY: 'fixture-key', crypto: require('node:crypto'), Buffer,
+    req: { method: 'POST' }, p: '/api/sessions/delete', res: {},
+    DATA_DIR: 'fixture', PROFILE: { id: 'workbuddy-cn', kind: 'workbuddy', dataRoot: 'fixture' },
+    normalizeSessionIdBatch: require('../scripts/session-db.js').normalizeSessionIdBatch,
+    isValidSessionId: id => id === 'session',
+    readBody: async () => body,
+    sqliteQuery: async () => [{ id: 'session', user_id: userId }], sqlPlaceholders: () => '?',
+    assertAccountSwitchIdle: async () => () => events.push('release'),
+    SESSION_DB: { async backupBeforeDelete(...args) {
+      assert.deepEqual(args, ['fixture', 'workbuddy-cn', 1]);
+      events.push('backup'); throw new Error('private-database-path');
+    } },
+    deleteSessionFiles: () => { events.push('files'); return 1; },
+    recordSessionDeletion: () => { events.push('rules'); return 0; },
+    sqliteRun: async () => { events.push('delete'); },
+    json: (_, status, response) => ({ status, body: response }), log() {},
+  });
+  const run = () => vm.runInContext('(async function () {' + source.slice(start, end) + '\n})()', ctx);
+  const preview = await run();
+  assert.deepEqual(events.splice(0), ['release']);
+  body = { ids: ['session'], previewToken: preview.body.previewToken };
+  const failure = await run();
+  assert.equal(failure.status, 409);
+  assert.equal(failure.body.code, 'SESSION_DELETE_BACKUP_FAILED');
+  assert.doesNotMatch(JSON.stringify(failure.body), /private-database-path/);
+  assert.deepEqual(events.splice(0), ['backup', 'release']);
+  const token = failure.body.backupFailureToken;
+  body.backupFailureToken = 'forged';
+  assert.equal((await run()).status, 409);
+  assert.deepEqual(events.splice(0), ['release']);
+  body.backupFailureToken = token;
+  userId = 'other';
+  delete body.previewToken;
+  assert.equal((await run()).status, 409, 'token cannot authorize a different range');
+  assert.deepEqual(events.splice(0), ['release']);
+  userId = 'source';
+  body.previewToken = preview.body.previewToken;
+  assert.equal((await run()).body.deleted, 1);
+  assert.deepEqual(events.splice(0), ['files', 'rules', 'delete', 'rules', 'release']);
+  delete body.backupFailureToken;
+  ctx.SESSION_DB.backupBeforeDelete = async () => { events.push('backup'); return { rotationFailed: false }; };
+  assert.equal((await run()).body.deleted, 1);
+  assert.deepEqual(events, ['backup', 'files', 'rules', 'delete', 'rules', 'release']);
+});
+
 test('delete route accepts more than 100 session IDs in one request', async (t) => {
   const { createSessionDb, normalizeSessionIdBatch } = require('../scripts/session-db.js');
   const root = tempDir(t);

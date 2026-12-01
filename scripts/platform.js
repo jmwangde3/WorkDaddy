@@ -227,6 +227,40 @@ function launcherHomeFor(launcherPath, explicitHome) {
   return path.dirname(localDir);
 }
 
+// On some Windows junctions realpath fails with UNKNOWN even though the
+// configured root is accessible. Walk the root's links only in that case.
+function resolveWindowsDataRoot(root, fileSystem = fs) {
+  const winPath = path.win32;
+  try { return fileSystem.realpathSync(root); }
+  catch (error) { if (error.code !== 'UNKNOWN') throw error; }
+
+  let current = winPath.resolve(root);
+  for (let hops = 0; hops <= 40; hops++) {
+    const { root: volume } = winPath.parse(current);
+    const parts = current.slice(volume.length).split('\\').filter(Boolean);
+    let prefix = volume;
+    let redirected = false;
+    for (let index = 0; index < parts.length; index++) {
+      prefix = winPath.join(prefix, parts[index]);
+      const stat = fileSystem.lstatSync(prefix);
+      if (stat.isSymbolicLink()) {
+        const target = fileSystem.readlinkSync(prefix);
+        const stripped = target.replace(/^(?:\\\\\?\\|\\\?\?\\)/, '');
+        const normalized = stripped !== target && /^UNC\\/i.test(stripped) ? '\\\\' + stripped.slice(4) : stripped;
+        if (stripped !== target && !/^(?:[a-z]:[\\/]|\\\\)/i.test(normalized)) {
+          throw new Error('不支持的 WorkBuddy 数据目录链接');
+        }
+        current = winPath.join(winPath.resolve(winPath.dirname(prefix), normalized), ...parts.slice(index + 1));
+        redirected = true;
+        break;
+      }
+      if (!stat.isDirectory()) throw Object.assign(new Error('WorkBuddy 数据目录不是目录'), { code: 'ENOTDIR' });
+    }
+    if (!redirected) return current;
+  }
+  throw Object.assign(new Error('WorkBuddy 数据目录包含过多链接'), { code: 'ELOOP' });
+}
+
 module.exports = {
   IS_WIN,
   IS_MAC,
@@ -246,5 +280,6 @@ module.exports = {
   pickLinuxDataRoot,
   linuxAuthFileFor,
   looksLikeSiblingRoot,
+  resolveWindowsDataRoot,
   LINUX_APP_CANDIDATES,
 };

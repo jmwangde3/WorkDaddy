@@ -16,8 +16,9 @@ test('All filters keep their height when the session list grows', { skip: !proce
   const functions = section('    var sessionsState =', '    // ===== 模型 pane') + section('    function sessionCopySizeText(', '    function showSessionCopyDetails(');
   const escape = source.split('\n').filter(line => /^  function esc(?:Attr)?\(/.test(line)).join('\n');
   const fixtures = Array.from({ length: 150 }, (_, i) => ({ id: 'fixture-' + i, user_id: 'fixture', title: 'Test session', cwd: '/fixture/project-' + Math.floor(i / 2), totalBytes: i ? 1024 : 200 * 1024 ** 2 }));
-  const setup = `var sessionsPane=document.querySelector('.wbs-pane'),root=document.body,IMPORT_ICON='',EXPORT_ICON='',TRASH_SVG='';
-    var setBuildTimeout=()=>0,registerDisposer=()=>{},toast=()=>{};
+  fixtures[0].workspaceDisplayName = fixtures[1].workspaceDisplayName = '工程 <A> · ' + '测试空间名称'.repeat(16);
+  const setup = `var sessionsPane=document.querySelector('.wbs-pane'),root=document.body,body=document.querySelector('.wbs-body'),IMPORT_ICON='',EXPORT_ICON='',TRASH_SVG='';
+    var alive=true,state={open:true},setBuildTimeout=()=>0,setBuildInterval=()=>0,registerDisposer=()=>{},toast=()=>{};
     var fixtures=${JSON.stringify(fixtures)};
     var api=async route=>route==='/api/accounts'?{accounts:[{uid:'fixture',nickname:'Test'}],current:{uid:'fixture'}}:
       route.startsWith('/api/sessions?')?{sessions:route.includes('range=today')?fixtures.slice(0,1):fixtures,totalBytes:1}:{};`;
@@ -64,7 +65,9 @@ test('All filters keep their height when the session list grows', { skip: !proce
         d.querySelector('[data-range="all"]').click();await Promise.resolve();await Promise.resolve();const allTime=measure();
         const bounds=header.getBoundingClientRect();
         const unclipped=[...header.querySelectorAll('button,select')].every(el=>{const r=el.getBoundingClientRect();return r.top>=bounds.top-1&&r.bottom<=bounds.bottom+1;});
-        list.scrollTop=100;return {small,all,today,allTime,unclipped,scrollable:list.scrollTop>0};
+        const [renamed,fallback]=list.querySelectorAll('.wbs-sess-group-name');
+        const workspaceNames=renamed?.textContent==='空间'+w.fixtures[0].workspaceDisplayName&&renamed.title.endsWith('/fixture/project-0')&&fallback?.textContent==='空间fixture/project-1';
+        list.scrollTop=100;return {small,all,today,allTime,unclipped,workspaceNames,scrollable:list.scrollTop>0};
       })()`);
       const label = `${width}px / ${height}px / ${theme}: ${JSON.stringify(result)}`;
       assert.equal(result.small.rows, 1, label);
@@ -74,6 +77,7 @@ test('All filters keep their height when the session list grows', { skip: !proce
       assert.ok(Math.abs(result.small.height - result.all.height) < 1, label);
       assert.ok(Math.abs(result.today.height - result.allTime.height) < 1, label);
       assert.ok(result.unclipped && result.scrollable, label);
+      assert.ok(result.workspaceNames, label);
     }
   } finally {
     await evaluate("document.getElementById('workdaddy-filter-layout-test')?.remove()");

@@ -3,7 +3,30 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const { PROFILES, getProfile, profileDataDir, listInstalledModelSources } = require('../scripts/profiles.js');
+const { PROFILES, getProfile, profileDataDir, listInstalledModelSources, resolveWorkBuddySessionPaths } = require('../scripts/profiles.js');
+const { resolveWindowsDataRoot } = require('../scripts/platform.js');
+
+test('Windows session junction fallback resolves the trusted root and rebases the database only', () => {
+  const configured = 'C:\\Users\\Tester\\.workbuddy';
+  const resolved = 'D:\\WorkBuddyData';
+  const profile = { kind: 'workbuddy', dataRoot: configured,
+    sessionDb: configured + '\\workbuddy.db', modelsFile: configured + '\\models.json' };
+  const fakeFs = {
+    realpathSync() { throw Object.assign(Error('fixture'), { code: 'UNKNOWN' }); },
+    lstatSync(file) { return { isSymbolicLink: () => file === configured, isDirectory: () => file !== configured }; },
+    readlinkSync(file) { assert.equal(file, configured); return '\\\\?\\' + resolved; },
+  };
+  const resolveRoot = root => resolveWindowsDataRoot(root, fakeFs);
+  assert.deepEqual(resolveWorkBuddySessionPaths(profile, 'win32', resolveRoot), {
+    ...profile, dataRoot: resolved, sessionDb: resolved + '\\workbuddy.db', sessionDbRoot: resolved,
+  });
+  const external = { ...profile, sessionDb: 'E:\\External\\workbuddy.db' };
+  assert.deepEqual(resolveWorkBuddySessionPaths(external, 'win32', resolveRoot), { ...external, dataRoot: resolved });
+  assert.equal(resolveWorkBuddySessionPaths(profile, 'darwin', resolveRoot), profile);
+  const codeBuddy = { ...profile, kind: 'codebuddy' };
+  assert.equal(resolveWorkBuddySessionPaths(codeBuddy, 'win32', resolveRoot), codeBuddy);
+  assert.throws(() => resolveWindowsDataRoot(configured, { ...fakeFs, readlinkSync: () => configured }), { code: 'ELOOP' });
+});
 
 test('模型导入始终列出其他三个客户端，未安装的来源保留为不可用选项', (t) => {
   t.mock.method(require('node:fs'), 'existsSync', () => false);

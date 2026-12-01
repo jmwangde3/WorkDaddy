@@ -2,6 +2,7 @@
 const path = require('node:path');
 const fs = require('node:fs');
 const {isCodeBuddyBinary} = require('./profiles');
+const {CODEBUDDY_SESSION_INCOMPATIBLE, CODEBUDDY_SESSION_READ_ONLY} = require('./session-copy-error');
 
 // Run on the official authentication service. Persist using Electron's own
 // encryption service before publishing to windows; never patch app.asar or
@@ -129,49 +130,102 @@ async function writeNativeSessions(changes) {
   });
 }
 
-async function findSessionService(send, onPause) {
-  const handler=await send('Runtime.evaluate',{expression:"process.getBuiltinModule('module').createRequire(process.execPath)('electron').ipcMain._invokeHandlers.get('codebuddy:getSession')"});
-  if(handler.result?.type !== 'function') throw new Error('未找到会话服务入口');
-  const props=await send('Runtime.getProperties',{objectId:handler.result.objectId,ownProperties:true});
-  const scopes=props.internalProperties?.find(p=>p.name==='[[Scopes]]');
-  if(!scopes?.value?.objectId) throw new Error('会话服务入口不兼容');
-  const list=await send('Runtime.getProperties',{objectId:scopes.value.objectId,ownProperties:true});
+function nativeSessionCapabilities() {
+  const readable = this._sessions instanceof Map;
+  const legacyNotifications = typeof this.notifyAgentManager === 'function';
+  const v2Notifications = typeof this.broadcastV2 === 'function' && typeof this.nextV2Revision === 'function';
+  return {
+    readable,
+    writable: readable && this._newSessions instanceof Set &&
+      typeof this.enqueueV2Write === 'function' && typeof this._db?.updateItems === 'function' &&
+      (legacyNotifications || v2Notifications),
+  };
+}
+
+async function readSessionCapabilities(send, objectId) {
+  const check = await send('Runtime.callFunctionOn', {
+    objectId, functionDeclaration: nativeSessionCapabilities.toString(), returnByValue: true,
+  });
+  return check.result?.value;
+}
+
+async function probeSessionService(send, onPause, channel, probe) {
+  const handler = await send('Runtime.evaluate', {
+    expression: "process.getBuiltinModule('module').createRequire(process.execPath)('electron').ipcMain._invokeHandlers.get(" + JSON.stringify(channel) + ")",
+    objectGroup: 'codedaddy-session-discovery',
+  });
+  if (handler.result?.type !== 'function' || !handler.result.objectId) return null;
+  const props = await send('Runtime.getProperties', {objectId: handler.result.objectId, ownProperties: true});
+  const scopes = props.internalProperties?.find(p => p.name === '[[Scopes]]');
+  if (!scopes?.value?.objectId) return null;
+  const list = await send('Runtime.getProperties', {objectId: scopes.value.objectId, ownProperties: true});
   let callback;
-  for(const scope of list.result.filter(p=>/Closure/.test(p.value?.description || ''))) {
-    const members=await send('Runtime.getProperties',{objectId:scope.value.objectId,ownProperties:true});
-    if(members.result.length > 8) continue;
-    const functions=members.result.filter(p=>p.value?.type==='function');
-    if(functions.length===1) {callback=functions[0].value.objectId;break;}
+  for (const scope of (list.result || []).filter(p => p.value?.objectId && /Closure/.test(p.value.description || ''))) {
+    const {result: members = []} = await send('Runtime.getProperties', {objectId: scope.value.objectId, ownProperties: true});
+    if (members.length > 8) continue;
+    const functions = members.filter(p => p.value?.type === 'function' && p.value.objectId);
+    if (functions.length === 1) {
+      callback = functions[0].value.objectId;
+      break;
+    }
   }
-  if(!callback) throw new Error('会话服务回调不兼容');
-  // V8 omits lexical `this` from arrow-function scopes. Briefly stop only our
-  // harmless getSession call to retain that receiver, then resume immediately.
-  // Never pause arbitrary application code, scan the heap or patch a prototype.
-  let breakpoint, timer;
+  if (!callback) return null;
+  // V8 omits lexical this from arrow-function scopes. Briefly stop only our
+  // read-only IPC callback to retain the receiver, then resume immediately.
+  let breakpoint, timer, pausedByUs = false;
   await send('Debugger.enable');
   try {
-    breakpoint=await send('Debugger.setBreakpointOnFunctionCall',{objectId:callback});
-    const paused=new Promise((resolve,reject)=>{
-      onPause(event=>{if(event.hitBreakpoints?.includes(breakpoint.breakpointId))resolve(event);});
-      timer=setTimeout(()=>{send('Debugger.resume').catch(()=>{});reject(new Error('会话服务发现超时'));},1000);
+    breakpoint = await send('Debugger.setBreakpointOnFunctionCall', {objectId: callback});
+    const paused = new Promise(resolve => {
+      onPause(event => {
+        if (!event.hitBreakpoints?.includes(breakpoint.breakpointId)) return;
+        pausedByUs = true;
+        resolve(event);
+      });
+      timer = setTimeout(() => resolve(null), 1000);
     });
-    const invocation=send('Runtime.callFunctionOn',{objectId:callback,functionDeclaration:"function(){return this(null,'__codedaddy_readonly_probe__');}",awaitPromise:true});
-    invocation.catch(()=>{}); // Timeout cleanup may run before the invocation settles.
-    const event=await paused;
-    const owner=await send('Debugger.evaluateOnCallFrame',{callFrameId:event.callFrames[0].callFrameId,expression:'this',objectGroup:'codedaddy-sessions'});
+    const invocation = send('Runtime.callFunctionOn', {
+      objectId: callback,
+      functionDeclaration: 'async function(probe) { await this(null, probe); }',
+      arguments: [{value: probe}],
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    const event = await Promise.race([paused, invocation.then(() => null)]);
+    if (!event?.callFrames?.[0]) return null;
+    const owner = await send('Debugger.evaluateOnCallFrame', {
+      callFrameId: event.callFrames[0].callFrameId, expression: 'this', objectGroup: 'codedaddy-sessions',
+    });
     await send('Debugger.resume');
+    pausedByUs = false;
     clearTimeout(timer);
     await invocation;
-    const objectId=owner.result?.objectId;
-    if(!objectId) throw new Error('会话服务对象不可用');
-    const check=await send('Runtime.callFunctionOn',{objectId,functionDeclaration:"function(){return this._sessions instanceof Map && this._newSessions instanceof Set && typeof this.enqueueV2Write==='function' && typeof this.notifyAgentManager==='function';}",returnByValue:true});
-    if(check.result?.value!==true) throw new Error('会话服务版本不兼容');
-    return objectId;
+    const objectId = owner.result?.objectId;
+    if (!objectId) return null;
+    const capabilities = await readSessionCapabilities(send, objectId);
+    return capabilities?.readable === true ? {objectId, writable: capabilities.writable === true} : null;
   } finally {
-    clearTimeout(timer);onPause(null);
-    await send('Debugger.resume').catch(()=>{});
-    if(breakpoint?.breakpointId) await send('Debugger.removeBreakpoint',{breakpointId:breakpoint.breakpointId}).catch(()=>{});
-    await send('Debugger.disable').catch(()=>{});
+    clearTimeout(timer);
+    if (breakpoint?.breakpointId) {
+      await send('Debugger.removeBreakpoint', {breakpointId: breakpoint.breakpointId}).catch(() => {});
+    }
+    if (pausedByUs) await send('Debugger.resume').catch(() => {});
+    onPause(null);
+    await send('Debugger.disable').catch(() => {});
+  }
+}
+
+async function findSessionService(send, onPause) {
+  try {
+    // Keep the verified legacy entry when available. Newer CodeBuddy releases
+    // may register only the read-only SessionBus v2 list callback.
+    const legacy = await probeSessionService(send, onPause, 'codebuddy:getSession', '__codedaddy_readonly_probe__');
+    if (legacy?.writable) return legacy;
+    const v2 = await probeSessionService(send, onPause, 'codebuddy:sessionBus:v2:list', {});
+    if (v2 || legacy) return v2 || legacy;
+    throw new Error(CODEBUDDY_SESSION_INCOMPATIBLE);
+  } finally {
+    await send('Runtime.releaseObjectGroup', {objectGroup: 'codedaddy-session-discovery'}).catch(() => {});
   }
 }
 
@@ -229,26 +283,49 @@ function createCodeBuddyNative({profile,WebSocketCtor}) {
     })().catch(error=>{close();throw new Error('无法连接 CodeBuddy 认证服务：'+error.message);}).finally(()=>{connecting=null;});
     return connecting;
   }
-  async function call(fn,args=[],kind='auth') {
+  async function getSessionService() {
     await connect();
-    if (kind === 'sessions' && !sessionService) {
+    if (!sessionService) {
       if(!sessionConnecting) sessionConnecting=findSessionService(send, listener=>{pauseListener=listener;})
-        .then(id=>{sessionService=id;}).finally(()=>{sessionConnecting=null;});
+        .then(found=>{sessionService=found;}).finally(()=>{sessionConnecting=null;});
       await sessionConnecting;
     }
-    const result=await send('Runtime.callFunctionOn',{objectId:kind==='sessions'?sessionService:service,functionDeclaration:fn.toString(),arguments:args.map(value=>({value})),awaitPromise:true,returnByValue:true});
+    return sessionService;
+  }
+  async function requireWritableSessionService() {
+    const found = await getSessionService();
+    if (!found.writable) {
+      // The native database can finish initializing after the session list is first opened.
+      found.writable = (await readSessionCapabilities(send, found.objectId))?.writable === true;
+    }
+    if (!found.writable) throw new Error(CODEBUDDY_SESSION_READ_ONLY);
+    return found;
+  }
+  async function call(fn,args=[],kind='auth') {
+    let objectId;
+    if (kind === 'auth') {
+      await connect();
+      objectId = service;
+    } else {
+      const found = kind === 'session-write' ? await requireWritableSessionService() : await getSessionService();
+      objectId = found.objectId;
+    }
+    const result=await send('Runtime.callFunctionOn',{objectId,functionDeclaration:fn.toString(),arguments:args.map(value=>({value})),awaitPromise:true,returnByValue:true});
     // Never include exception descriptions: official errors can embed auth data.
-    if(result.exceptionDetails) throw new Error('CodeBuddy 认证操作失败，原生服务未确认成功');
+    if(result.exceptionDetails) throw new Error(kind === 'auth'
+      ? 'CodeBuddy 认证操作失败，原生服务未确认成功'
+      : 'CodeBuddy 会话操作失败，原生服务未确认成功');
     return result.result?.value;
   }
   return {
     connect,close,
     sessionItems:()=>call(function(){return Array.from(this._sessions, ([id,value])=>({key:'session:'+id,value:JSON.stringify(value)}));},[],'sessions'),
-    writeSessions:changes=>call(writeNativeSessions,[changes],'sessions'),
+    assertSessionWritable:async()=>{await requireWritableSessionService();},
+    writeSessions:changes=>call(writeNativeSessions,[changes],'session-write'),
     read:()=>call(async function(){return (await this.getCurrentSessionAsync()) || null;}),
     replace:session=>call(replaceNativeSession,[session]),
     // Fake logout preserves the backed-up token; official logout may revoke it.
     logout:async()=>{await call(replaceNativeSession,[null]);return true;},
   };
 }
-module.exports={createCodeBuddyNative,findAuthService,replaceNativeSession,writeNativeSessions};
+module.exports={createCodeBuddyNative,findAuthService,findSessionService,replaceNativeSession,writeNativeSessions};

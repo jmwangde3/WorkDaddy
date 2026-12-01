@@ -751,6 +751,33 @@ test('active session copy keeps waiting through a longer renderer flush', async 
   assert.equal(ctx.publicAutoCopyJob(job).openSessionId, 'active-target');
 });
 
+test('background sync retries when an attachment changes during snapshot validation', async t => {
+  const h = harness(t, true);
+  lib.setAutoCopyAllSessions(h.root, true);
+  const attachment = path.join(h.root, 'tasks', 'a', 'attachment.bin');
+  fs.mkdirSync(path.dirname(attachment), { recursive: true });
+  fs.writeFileSync(attachment, 'initial');
+  let changed = false;
+  h.ctx.assertSessionSyncIdle = async () => {
+    if (changed) return;
+    changed = true;
+    fs.appendFileSync(attachment, ' snapshot update');
+  };
+  Object.assign(h.ctx, {
+    autoCopyJobs: new Map(), autoCopyQueue: [], cdp: { connected: false },
+    syncSessionPins: async () => {}, runAutoCopyQueue() {}, pruneAutoCopyJobs() {},
+  });
+  const start = source.indexOf('function startAutoCopyJob(');
+  vm.runInNewContext(source.slice(start, source.indexOf('function activeAutoCopyJob(', start)), h.ctx);
+  const job = h.ctx.startAutoCopyJob('one', 'two', []);
+  await h.ctx.autoCopyQueue[0].run();
+  assert.equal(changed, true);
+  assert.equal(job.status, 'done');
+  assert.equal(job.copied, 1);
+  assert.equal(h.ctx.publicAutoCopyJob(job).transfer, null);
+  assert.equal(fs.readFileSync(path.join(h.root, 'tasks', 'b', 'attachment.bin'), 'utf8'), 'initial snapshot update');
+});
+
 test('unchanged requested session resolves its target without entering the copy worker', async () => {
   let copies = 0;
   const ctx = { syncSessionPins: async () => {}, codeBuddyFiles: null, assertSessionAccountIdentity, sanitizeSessionCopyError,
@@ -842,10 +869,17 @@ test('automatic session sync uses a bounded worker pool', async () => {
 });
 
 test('automatic session sync aggregates copied bytes independently across workers', async () => {
+  let started = 0;
+  let markFirstBatchStarted;
+  let finishCopies;
+  const firstBatchStarted = new Promise(resolve => { markFirstBatchStarted = resolve; });
+  const canFinish = new Promise(resolve => { finishCopies = resolve; });
   const ctx = { syncSessionPins: async () => {}, codeBuddyFiles: null, assertSessionAccountIdentity, sanitizeSessionCopyError, crypto, PROFILE: { dataRoot: 'fixture-root' }, autoCopyJobs: new Map(), autoCopyQueue: [], Date,
     yieldAutoCopyToRenderer: async () => {}, buildAutoCopyPlan: async () => Array.from({ length: 8 }, (_, id) => ({ id: String(id) })),
-    copySessionRecord: async () => {
-      await new Promise(resolve => setTimeout(resolve, 2));
+    copySessionRecord: async (_, __, options) => {
+      options.onTransferProgress({ bytes: 25, totalBytes: 100 });
+      if (++started === 4) markFirstBatchStarted();
+      await canFinish;
       return { status: 'copied', sourceBytes: 100, copiedBytes: 100, totalBytes: 100 };
     },
     log() {}, runAutoCopyQueue() {}, pruneAutoCopyJobs() {}, setTimeout,
@@ -853,8 +887,15 @@ test('automatic session sync aggregates copied bytes independently across worker
   const start = source.indexOf('function startAutoCopyJob(');
   vm.runInNewContext(source.slice(start, source.indexOf('function activeAutoCopyJob(', start)), ctx);
   const job = ctx.startAutoCopyJob('one', 'two', []);
-  await ctx.autoCopyQueue[0].run();
+  const running = ctx.autoCopyQueue[0].run();
+  await firstBatchStarted;
+  try {
+    const transfer = ctx.publicAutoCopyJob(job).transfer;
+    assert.deepEqual({ ...transfer }, { bytes: 100, totalBytes: 400, sessionFraction: 1 });
+  } finally { finishCopies(); }
+  await running;
   assert.equal(job.copiedBytes, 800);
+  assert.equal(ctx.publicAutoCopyJob(job).transfer, null);
 });
 
 test('macOS packaging includes the required sync module', () => {

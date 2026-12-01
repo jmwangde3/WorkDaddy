@@ -133,6 +133,7 @@ const {
   backupPath,
   updateMeta,
   canonicalWorkspace,
+  readWorkspaceDisplayNames,
   getAutoCopyRules,
   dedupeAutoCopySessionRows,
   setAutoCopyRule,
@@ -160,6 +161,8 @@ const {
   workbuddyModelsFile,
   listOfficialModels,
   readOfficialModel,
+  normalizeCustomModel,
+  addCustomModel,
   deleteOfficialModels,
   listModelBackups,
   backupOfficialModel,
@@ -187,7 +190,7 @@ const {
   shouldRefreshAccessToken,
   normalizeTimestamp: normalizeTokenTimestamp,
 } = require('./token-refresh.js');
-const { fetchGrowthTodayActive, activateGrowthAccount, fetchGrowthStreak, createGrowthStreakCache } = require('./growth-active.js');
+const { fetchGrowthTodayActive, activateGrowthAccount, fetchGrowthStreak, claimGrowthStreakReward, createGrowthStreakCache } = require('./growth-active.js');
 const {
   createDailyProgressCache,
   fetchDailyProgress,
@@ -201,7 +204,7 @@ const {
   telemetryEnvironmentOverride,
 } = require('./sentry-report.js');
 const { createUsageReporter } = require('./usage-report.js');
-const { getProfile, profileDataDir, listInstalledModelSources, sharedDataDir, isFullWindowsPath, isCodeBuddyBinary } = require('./profiles.js');
+const { getProfile, resolveWorkBuddySessionPaths, profileDataDir, listInstalledModelSources, sharedDataDir, isFullWindowsPath, isCodeBuddyBinary } = require('./profiles.js');
 const plat = require('./platform.js');
 const { readWorkBuddyTarget } = require('./workbuddy-target.js');
 const { BINDING, createRendererApiBridge, rendererBridgeSource } = require('./renderer-api-bridge.js');
@@ -448,12 +451,13 @@ const { previewPackage, PACKAGE_FORMAT_VERSION } = require('./automation-package
 const { exportTasks, importTasks, readTransferBody } = require('./automation-transfer.js');
 const { createAutomationDiscovery } = require('./automation-discovery.js');
 const { createAutomationLikesClient } = require('./automation-likes.js');
+const { createSponsorCache } = require('./sponsor-cache.js');
 const { createOfficialAutomationSync } = require('./official-automation-sync.js');
 
 const { createAutomationNotifier } = require('./toast-options.js');
 const { runCompletionReport, probeAccountCompletion } = require('./completion-report.js');
 const { createPrimaryAccountStore } = require('./primary-account.js');
-const PROFILE = getProfile();
+const PROFILE = resolveWorkBuddySessionPaths(getProfile());
 const DATA_DIR = defaultDataDir();
 const codeBuddyFiles = PROFILE.kind === 'codebuddy' ? createCodeBuddyFiles({root: PROFILE.historyRoot, sync:sessionSync, resolveAccountUid: uid => assertSessionAccountIdentity(uid)}) : null;
 if (codeBuddyFiles) sessionSync = codeBuddyFiles.sync;
@@ -777,6 +781,7 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 const DAEMON_VERSION = '1.3.16';
 const DAEMON_BUILD_ID = 'release-1.3.16-full-fork';
 const usageReporter = createUsageReporter({ profile: PROFILE.id, version: DAEMON_VERSION });
+const sponsorCache = createSponsorCache({ dataDir: sharedDataDir() });
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
   // Public source metadata is shared; compatibility and installed tasks stay profile-specific.
@@ -4238,6 +4243,7 @@ function isIgnorableAutomationSyncFailure(job) {
 }
 async function assertSessionSyncIdle(sessionIds = []) {
   if (PROFILE.kind === 'codebuddy') {
+    await codeBuddyNative.assertSessionWritable();
     const sessions=(await codeBuddyNative.sessionItems()).map(item=>JSON.parse(item.value));
     if(sessions.some(s=>(!sessionIds.length || sessionIds.includes(s.conversationId)) && ['Working','Planning'].includes(s.status))) throw new Error('当前账号有会话仍在运行，请等待完成或停止后再同步');
     return;
@@ -5172,6 +5178,8 @@ function buildInjectScript() {
     .replace(/__WBS_AVATAR_LOGO__/g, 'data:image/svg+xml;base64,' + fs.readFileSync(path.join(__dirname, 'assets', 'workdaddy-app-icon-source.svg')).toString('base64'))
     .replace(/__WBS_LOGO__/g, 'data:image/svg+xml;base64,' + fs.readFileSync(path.join(__dirname, 'assets', 'workdaddy-logo.svg')).toString('base64'))
     .replace(/__WBS_BUDDY_MARK__/g, 'data:image/svg+xml;base64,' + fs.readFileSync(path.join(__dirname, 'assets', 'workbuddy-buddy-mark.svg')).toString('base64'))
+    .replace(/__WBS_SPONSOR_LOGO__/g, 'data:image/webp;base64,' + fs.readFileSync(path.join(__dirname, 'assets', 'daddy-ai-logo.webp')).toString('base64'))
+    .replace(/__WBS_SPONSOR_BANNER__/g, 'data:image/webp;base64,' + fs.readFileSync(path.join(__dirname, 'assets', 'daddy-ai-banner.webp')).toString('base64'))
     .replace(/__WBS_PLATFORM__/g, JSON.stringify(process.platform));
 }
 
@@ -5249,7 +5257,8 @@ async function writeDiagnosticsSnapshot(reason) {
 
 // ===== SESSIONS_API_MARK：会话管理（读 WorkBuddy workbuddy.db）=====
 const SESSIONS_DB = PROFILE.sessionDb;
-const SESSION_DB = createSessionDb({ dbPath: SESSIONS_DB });
+const SESSION_DB = createSessionDb({ dbPath: SESSIONS_DB, managedRoot: PROFILE.sessionDbRoot });
+const SESSION_DELETE_BACKUP_KEY = crypto.randomBytes(32);
 const officialAutomationSyncEngine = PROFILE.kind === 'workbuddy'
   ? createOfficialAutomationSync({
     dataDir: DATA_DIR,
@@ -5722,7 +5731,37 @@ function sqlPlaceholders(values) {
   return values.map(() => '?').join(',');
 }
 
-async function insertCopiedSession(src, targetUid, newId) {
+async function copiedSessionSpaceValue(src, targetUid) {
+  if (PROFILE.kind !== 'workbuddy' || !targetUid || Number(src.is_playground) || Number(src.is_background_automation)) return null;
+  const cwd = String(src.cwd || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!cwd) return null;
+  const schema = await sqliteQuery(
+    "SELECT 'sessions' AS table_name, name FROM pragma_table_info('sessions') " +
+    "UNION ALL SELECT 'spaces', name FROM pragma_table_info('spaces') " +
+    "UNION ALL SELECT 'space_folders', name FROM pragma_table_info('space_folders');"
+  );
+  const columns = new Set(schema.map(row => row.table_name + '.' + row.name));
+  if (!['sessions.space_id', 'spaces.id', 'spaces.user_id', 'spaces.status', 'spaces.deleted_at',
+    'spaces.primary_folder_path', 'spaces.create_folder_path'].every(column => columns.has(column))) return null;
+
+  const collation = process.platform === 'win32' ? ' COLLATE NOCASE' : '';
+  const match = column => "rtrim(replace(trim(" + column + "), char(92), '/'), '/') = ?" + collation;
+  const folders = [match('s.primary_folder_path'), match('s.create_folder_path')];
+  if (columns.has('space_folders.space_id') && columns.has('space_folders.path')) {
+    folders.push('EXISTS (SELECT 1 FROM space_folders AS f WHERE f.space_id = s.id AND ' + match('f.path') + ')');
+  }
+  const local = columns.has('spaces.transport') ? " AND s.transport = 'local'" : '';
+  // Resolve the owner and the unique live match in the INSERT itself, so a
+  // concurrent space move or deletion cannot invalidate a precomputed id.
+  return {
+    sql: '(SELECT CASE WHEN COUNT(*) = 1 THEN MIN(s.id) END FROM spaces AS s ' +
+      "WHERE s.user_id = ? COLLATE BINARY AND s.status = 'active' AND (s.deleted_at IS NULL OR s.deleted_at < 0)" + local +
+      ' AND (' + folders.join(' OR ') + '))',
+    params: [targetUid, ...folders.map(() => cwd)],
+  };
+}
+
+async function insertCopiedSession(src, targetUid, newId, bindSpace = true) {
   let rollbackNativeIndex = null;
   if (codeBuddyFiles) {
     codeBuddyFiles.register({...src,id:newId,user_id:targetUid});
@@ -5754,11 +5793,11 @@ async function insertCopiedSession(src, targetUid, newId) {
     src.project_id || null,
   ];
   try {
-  await sqliteRun(
-    'INSERT INTO sessions (' + SESSION_COPY_COLUMNS.join(',') + ') VALUES (' + sqlPlaceholders(vals) + ');',
-    vals
-  );
-  } catch(error) {
+    const space = bindSpace ? await copiedSessionSpaceValue(src, targetUid) : null;
+    const columns = SESSION_COPY_COLUMNS.join(',') + (space ? ',space_id' : '');
+    const values = sqlPlaceholders(vals) + (space ? ',' + space.sql : '');
+    await sqliteRun('INSERT INTO sessions (' + columns + ') VALUES (' + values + ');', space ? vals.concat(space.params) : vals);
+  } catch (error) {
     if(rollbackNativeIndex) await rollbackNativeIndex();
     throw error;
   }
@@ -5870,7 +5909,7 @@ async function importSessionArchives(payload, targetUid, staged = false) {
       if (codeBuddyFiles) codeBuddyFiles.register({...record,id:newId,user_id:ownerUid});
       if (staged) await restoreStagedSessionArchiveFiles(PROFILE.dataRoot, archive, newId);
       else await restoreSessionArchiveFiles(PROFILE.dataRoot, archive, newId);
-      await insertCopiedSession(record, ownerUid, newId);
+      await insertCopiedSession(record, ownerUid, newId, false);
       imported.push({ sourceId: oldId, id: newId, uid: ownerUid });
     } catch (error) {
       try { deleteSessionFiles(PROFILE.dataRoot, newId); } catch (_) {}
@@ -6549,6 +6588,7 @@ async function copySessionRecord(src, targetUid, options = {}) {
         backupRoot: path.join(DATA_DIR, 'session-sync-backups'), metadata: toRow,
         missingOnly, guard: verifyRows,
         onProgress: options.onProgress,
+        onTransferProgress: options.onTransferProgress,
         commit,
       });
       totalBytes = applied.totalBytes;
@@ -7012,6 +7052,7 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
     copiedBytes: 0,
     processedBytes: 0,
     totalBytes: null,
+    activeTransfers: new Map(),
     copyStartedAt: null,
     startedAt: Date.now(),
     finishedAt: null,
@@ -7041,10 +7082,10 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
     // directory metadata I/O, while keeping the disk pressure bounded on
     // lower-end Windows machines.
     const concurrency = Math.min(4, Math.max(1, job.plan.length));
-    // The active conversation is still flushed by WorkBuddy for a short
-    // period after account navigation. Give that one requested session a
-    // bounded backoff retry window; ordinary sessions remain fail-fast.
-    const activeSessionRetryDelays = [350, 700, 1200];
+    // WorkBuddy can still flush conversations or attachments after a switch.
+    // Re-read a fresh snapshot on retry instead of accepting changed bytes.
+    const retryDelays = [350, 700, 1200];
+    const transientCodes = new Set(['EBUSY', 'EPERM', 'EACCES', 'ENOENT', 'SQLITE_BUSY', 'SQLITE_LOCKED']);
     let nextIndex = 0;
     const recoverOpenSessionTarget = (src) => {
       if (!job.openSessionId || String(src && src.id || '') !== job.openSessionId || job.openSessionTargetId) return;
@@ -7090,6 +7131,7 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
             try {
               result = await copySessionRecord(src, targetUid, {
                 sourceUid, lineageId: src.lineageId, auto: true,
+                onTransferProgress: progress => job.activeTransfers.set(index, progress),
                 onProgress: (progress) => {
                   const bytes = Math.max(0, Number(progress && progress.bytes) || 0);
                   reportedBytes += bytes;
@@ -7098,10 +7140,15 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
               });
               break;
             } catch (error) {
-              if (!activeSession || copyAttempt >= activeSessionRetryDelays.length) throw error;
-              const retryDelay = activeSessionRetryDelays[copyAttempt];
+              job.activeTransfers.delete(index);
+              job.copiedBytes -= reportedBytes;
+              reportedBytes = 0;
+              const transient = transientCodes.has(error?.code) ||
+                /会话(?:文件|记录)正在变化|(?:源|目标)会话(?:正在|已)变化|会话(?:文件|备份)校验失败/.test(String(error?.message || ''));
+              if ((!activeSession && !transient) || copyAttempt >= retryDelays.length) throw error;
+              const retryDelay = retryDelays[copyAttempt];
               copyAttempt++;
-              log(`[sessions-auto-copy] 当前会话复制失败，${retryDelay}ms 后重试 attempt=${copyAttempt}: ${error.message}`);
+              log(`[sessions-auto-copy] 会话复制暂未完成，${retryDelay}ms 后重试 attempt=${copyAttempt}`);
               await new Promise((resolve) => setTimeout(resolve, retryDelay));
               await yieldAutoCopyToRenderer();
             }
@@ -7150,6 +7197,7 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
             log(`[sessions-auto-copy] ${sourceUid} -> ${targetUid} 会话 ${src.id} 失败: ${e.message}`);
           }
         }
+        job.activeTransfers.delete(index);
         if (index < 500) job.details[index] = detail;
         job.processed++;
       }
@@ -7222,6 +7270,12 @@ function publicAutoCopyJob(job) {
   if (!job) return null;
   const copiedBytes = typeof job.copiedBytes === 'number' && Number.isFinite(job.copiedBytes) ? Math.max(0, job.copiedBytes) : null;
   const elapsedMs = job.copyStartedAt == null ? 0 : Math.max(0, (job.finishedAt == null ? Date.now() : job.finishedAt) - job.copyStartedAt);
+  const transfer = { bytes: 0, totalBytes: 0, sessionFraction: 0 };
+  for (const item of job.activeTransfers?.values() || []) {
+    transfer.bytes += item.bytes;
+    transfer.totalBytes += item.totalBytes;
+    transfer.sessionFraction += item.bytes / item.totalBytes;
+  }
   return {
     id: job.id,
     status: job.status,
@@ -7231,6 +7285,7 @@ function publicAutoCopyJob(job) {
     copiedBytes,
     processedBytes: typeof job.processedBytes === 'number' ? Math.max(0, job.processedBytes) : null,
     totalBytes: typeof job.totalBytes === 'number' && Number.isFinite(job.totalBytes) ? Math.max(0, job.totalBytes) : null,
+    transfer: transfer.totalBytes ? transfer : null,
     averageBytesPerSecond: copiedBytes == null || !elapsedMs ? null : Math.round(copiedBytes * 1000 / elapsedMs),
     skipped: job.skipped,
     partial: job.partial,
@@ -11089,6 +11144,10 @@ function handleApi(req, res) {
     return json(res, 401, { ok: false, error: '本地 API 未授权' });
   }
 
+  if (req.method === 'GET' && p === '/api/ads') {
+    return sponsorCache.refresh().then(() => json(res, 200, sponsorCache.snapshot(url.searchParams.get('revision'))));
+  }
+
   if (req.method === 'POST' && p === '/api/inject') {
     return injectWidgetManual().then(
       (info) => json(res, 200, { ok: true, mounted: !!(info && info.mounted) }),
@@ -11805,13 +11864,11 @@ function handleApi(req, res) {
 
   if (req.method === 'POST' && p === '/api/client-launch-settings') {
     return readBody(req).then((body) => {
-      if (process.platform !== 'win32' || PROFILE.id !== 'workbuddy-ai' || !body || typeof body.softwareRendering !== 'boolean') {
-        return json(res, 400, { ok: false, error: '仅 Windows WorkBuddy AI 支持布尔值软件渲染设置' });
-      }
       try {
         return json(res, 200, { ok: true, ...setClientLaunchSettings(DATA_DIR, PROFILE.id, body, process.platform) });
-      } catch (_) {
-        return json(res, 500, { ok: false, error: '保存软件渲染设置失败，请重试' });
+      } catch (error) {
+        if (error.code === 'INVALID_CLIENT_LAUNCH_SETTINGS') return json(res, 400, { ok: false, error: error.message });
+        return json(res, 500, { ok: false, error: '保存客户端启动设置失败，请重试' });
       }
     });
   }
@@ -12259,6 +12316,52 @@ function handleApi(req, res) {
       if (!fs.existsSync(accountBackupFile(uid))) return json(res, 404, { ok: false, error: '账号备份不存在' });
       const activityStreak = await growthStreakCache.get(uid);
       return json(res, 200, { ok: true, uid, activityStreak });
+    });
+  }
+
+  // Claim one continuous-login tier reward with the account's own token. The
+  // reward is granted to that account; the current login is never switched.
+  if (req.method === 'POST' && p === '/api/growth/streak/claim') {
+    return readBody(req).then(async (body) => {
+      const uid = String(body && body.uid || '').trim();
+      const tier = String(body && body.tier || '').trim();
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(uid)) return json(res, 400, { ok: false, error: 'uid 格式无效' });
+      if (!/^(7d|14d|28d)$/.test(tier)) return json(res, 400, { ok: false, error: '连续登录奖励档位无效' });
+      if (PROFILE.capabilities.growthDaily !== true) return json(res, 400, { ok: false, error: '当前客户端不支持成长计划奖励领取' });
+      if (!fs.existsSync(accountBackupFile(uid))) return json(res, 404, { ok: false, error: '账号备份不存在' });
+      let token = '';
+      try {
+        const j = wdCompatDecryptAuthJson(JSON.parse(fs.readFileSync(accountBackupFile(uid), 'utf8'))); // [wd-compat]
+        token = wdCompatAuthToken(j.auth);
+      } catch (error) {
+        log(`[growth] 读取 ${uid} 备份失败: ${redactDiagnosticText(error && error.message || error, 120)}`);
+        return json(res, 500, { ok: false, error: '读取账号备份失败' });
+      }
+      if (!token) return json(res, 400, { ok: false, error: '备份中无 accessToken' });
+      const refreshStreak = async () => {
+        try { return await growthStreakCache.get(uid, { force: true }); }
+        catch (_) { return null; }
+      };
+      try {
+        const claim = await claimGrowthStreakReward(token, tier, { apiHost: PROFILE.apiHost });
+        // Redeeming changes the tier status; refresh before the panel re-renders.
+        const streak = await refreshStreak();
+        log(`[growth] 账号 ${uid} 连续登录 ${tier} 奖励已领取`);
+        return json(res, 200, { ok: true, uid, ...claim, streak });
+      } catch (error) {
+        // The official endpoint reports a repeat redeem as 409 duplicate; that is
+        // a successful end state, so refresh the status and report it as claimed.
+        if (error && error.duplicate) {
+          const streak = await refreshStreak();
+          const claimed = streak && streak.status === 'ready' && Array.isArray(streak.tiers) && streak.tiers.some(item => item.key === tier && item.status === 'claimed');
+          if (!claimed) return json(res, 409, { ok: false, error: '领取状态未能确认，请刷新后重试' });
+          log(`[growth] 账号 ${uid} 连续登录 ${tier} 奖励此前已领取`);
+          return json(res, 200, { ok: true, uid, tier, alreadyClaimed: true, streak });
+        }
+        log(`[growth] 账号 ${uid} 领取连续登录 ${tier} 奖励失败: ${redactDiagnosticText(error && error.message || error, 160)}`);
+        if (error && error.expired) return json(res, 401, { ok: false, expired: true, error: '登录身份过期' });
+        return json(res, 500, { ok: false, uid, tier, error: error && error.message || '连续登录奖励领取失败' });
+      }
     });
   }
 
@@ -12798,6 +12901,14 @@ function handleApi(req, res) {
         const totalBytes = allSessions.every(row => typeof row.totalBytes === 'number' && Number.isFinite(row.totalBytes))
           ? allSessions.reduce((sum, row) => sum + row.totalBytes, 0) : null;
         const sessions = rangeMs ? allSessions.filter(row => Number(row.last_activity_at ?? row.updated_at ?? row.created_at) >= rangeMs) : allSessions;
+        if (PROFILE.kind === 'workbuddy') {
+          const paths = Array.from(new Set(sessions.map(row => row.cwd).filter(Boolean)));
+          const displayNames = await readWorkspaceDisplayNames(PROFILE.dataRoot, paths);
+          for (const session of sessions) {
+            const displayName = displayNames.get(session.cwd);
+            if (displayName) session.workspaceDisplayName = displayName;
+          }
+        }
         const currentRules = uid
           ? (rulesByUid[uid] || (() => {
               const rules = getAutoCopyRules(DATA_DIR, uid);
@@ -12817,6 +12928,34 @@ function handleApi(req, res) {
         });
       })
       .catch((e) => json(res, 500, { ok: false, error: e.message }));
+  }
+  // Lightweight sidebar index: no session payload or filesystem size scans.
+  if (req.method === 'GET' && p === '/api/sidebar-groups/maps') {
+    if (PROFILE.kind !== 'workbuddy') return json(res, 400, { ok: false, error: '当前客户端不支持侧边栏分组' });
+    return Promise.all([
+      sqliteQuery("SELECT id, cwd FROM sessions WHERE deleted_at IS NULL;"),
+      sqliteQuery("SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('spaces', 'workspaces');"),
+    ]).then(async ([sessions, tables]) => {
+      let spaces = [];
+      if (tables.some(row => row.name === 'spaces')) {
+        const rows = await sqliteQuery("SELECT id, primary_folder_path, create_folder_path FROM spaces WHERE deleted_at IS NULL OR deleted_at < 0;");
+        spaces = rows.map(row => ({ id: row.id, path: row.primary_folder_path || row.create_folder_path || '' }));
+      } else if (tables.some(row => row.name === 'workspaces')) {
+        // Some WorkBuddy clients record workspace paths without sidebar space IDs.
+        spaces = await sqliteQuery("SELECT '' AS id, path FROM workspaces WHERE path IS NOT NULL AND TRIM(path) != '';");
+      }
+      const result = { ok: true, sessions, spaces };
+      if (url.searchParams.get('titles') === '1') {
+        const uid = String((currentAccount() || {}).uid || '').trim();
+        result.sessionTitles = uid ? await sqliteQuery(
+          "SELECT id, cwd, COALESCE(NULLIF(TRIM(custom_title), ''), NULLIF(TRIM(title), ''), '') AS title " +
+          "FROM sessions WHERE user_id = ? AND deleted_at IS NULL AND COALESCE(is_background_automation, 0) = 0 " +
+          "AND cwd IS NOT NULL AND TRIM(cwd) != '' ORDER BY title COLLATE NOCASE, id;",
+          [uid],
+        ).catch(() => null) : [];
+      }
+      return json(res, 200, result);
+    }).catch(() => json(res, 500, { ok: false, error: '读取侧边栏目录失败' }));
   }
   // 会话空间列表：GET /api/sessions/workspaces
   if (req.method === 'GET' && p === '/api/sessions/workspaces') {
@@ -12880,6 +13019,45 @@ function handleApi(req, res) {
       officialError = e.message;
     }
     return json(res, 200, { ok: true, file: workbuddyModelsFile(), official, officialError, backups: listModelBackups(DATA_DIR), imports: listInstalledModelSources(PROFILE.id) });
+  }
+  if (req.method === 'POST' && p === '/api/models/add') {
+    return readBody(req).then(body => {
+      try {
+        return json(res, 200, { ok: true, ...addCustomModel(workbuddyModelsFile(), body) });
+      } catch (e) {
+        return json(res, 400, { ok: false, error: e.message });
+      }
+    });
+  }
+  if (req.method === 'POST' && p === '/api/models/test-draft') {
+    return readBody(req).then(async body => {
+      let model;
+      try { model = normalizeCustomModel(body); }
+      catch (e) { return json(res, 400, { ok: false, error: e.message }); }
+      try {
+        const response = await fetch(model.url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + model.apiKey },
+          body: JSON.stringify({ model: model.id, messages: [{ role: 'user', content: 'Reply with OK.' }], stream: false }),
+          redirect: 'manual',
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => {});
+          const status = response.status;
+          const error = status === 401 || status === 403 ? `请检查 API Key 和模型权限（HTTP ${status}）` : `供应商返回 HTTP ${status}，请检查接口地址和模型 ID`;
+          return json(res, 400, { ok: false, error });
+        }
+        const result = await response.json().catch(() => null);
+        const message = result?.choices?.[0]?.message;
+        if (!message || typeof message !== 'object' || Array.isArray(message)) {
+          return json(res, 400, { ok: false, error: '供应商未返回有效的 Chat Completions 响应' });
+        }
+        return json(res, 200, { ok: true });
+      } catch (_) {
+        return json(res, 400, { ok: false, error: '连接失败或超时，请检查接口地址和网络' });
+      }
+    });
   }
   if (req.method === 'POST' && p === '/api/models/import') {
     return readBody(req).then((body) => {
@@ -13206,11 +13384,12 @@ function handleApi(req, res) {
       let ids;
       try { ids = normalizeSessionIdBatch(body && body.ids); }
       catch (e) { return json(res, 400, { ok: false, error: e.message }); }
-      const targetUid = (body.targetUid || '').trim();
+      const targetUid = typeof body.targetUid === 'string' ? body.targetUid.trim() : '';
       if (!ids.length) return json(res, 400, { ok: false, error: '未选择会话' });
       if (!targetUid) return json(res, 400, { ok: false, error: '未指定目标账号' });
       if (accountSwitchInProgress) return json(res, 409, { ok: false, error: '账号正在切换，请稍后同步' });
-      const copyOperation = Symbol('manual-session-copy');
+      const copyOperation = Symbol.for('manual-session-copy');
+      if (sessionCopyLocks.has(copyOperation)) return json(res, 409, { ok: false, error: '正在同步会话，请稍候' });
       sessionCopyLocks.set(copyOperation, true);
       try {
         await captureSessionPins();
@@ -13219,17 +13398,35 @@ function handleApi(req, res) {
           "SELECT id, cwd, user_id, title, custom_title, status, created_at, updated_at, last_activity_at, is_playground, source_mode, is_background_automation, mode, model, expert_id, expert_locale, expert_runtime_identity, expert_marketplace, permission_mode, use_sandbox_cli, project_id FROM sessions WHERE id IN (" + sqlPlaceholders(ids) + ") AND deleted_at IS NULL AND COALESCE(is_background_automation, 0) = 0;",
           ids
         );
-        if (!srcRows.length) return json(res, 404, { ok: false, error: '源会话不存在' });
-        let copied = 0, skipped = 0, conflicts = 0;
+        const byId = new Map(srcRows.map(row => [String(row.id), row]));
+        const details = [];
+        const pinOwners = new Set();
+        let copied = 0, skipped = 0, conflicts = 0, failed = 0;
         let warning = '';
-        for (const src of srcRows) {
-          const result = await copySessionRecord(src, targetUid);
-          if (result.warning) warning = result.warning;
-          if (result.status === 'conflict') conflicts++;
-          else if (result.status === 'skipped') skipped++;
-          else copied++;
+        for (const id of ids) {
+          const src = byId.get(id);
+          if (!src) {
+            failed++;
+            details.push({ id, status: 'failed', error: '源会话不存在' });
+            continue;
+          }
+          const label = src.custom_title || src.title || '';
+          try {
+            const result = await copySessionRecord(src, targetUid);
+            const status = result.status;
+            details.push({ id, label, status, branched: result.branched, warning: result.warning, totalBytes: result.totalBytes });
+            if (result.warning) warning = result.warning;
+            if (status === 'conflict') conflicts++;
+            else if (status === 'skipped') skipped++;
+            else if (status === 'partial') failed++;
+            else copied++;
+            pinOwners.add(String(src.user_id || ''));
+          } catch (error) {
+            failed++;
+            details.push({ id, label, status: 'failed', error: sanitizeSessionCopyError(error) });
+          }
         }
-        for (const sourceUid of new Set(srcRows.map(row => String(row.user_id || '')))) await syncSessionPins(sourceUid, targetUid);
+        for (const sourceUid of pinOwners) await syncSessionPins(sourceUid, targetUid);
         // [CodeBuddy 会话同步] 同步到当前账号时刷新 IDE workbench：扩展宿主的
         // indexCache 不因外部写 index.json 失效，侧边栏要等 TTL/重启才显示（详见
         // reloadIdeWorkbenchWindows 注释）。同步到其他账号无需刷新——切号时
@@ -13240,9 +13437,11 @@ function handleApi(req, res) {
           await refreshWorkBuddySessionList(targetUid, 'sessions-copy');
           reloadIdeWorkbenchWindows('sessions-copy');
         }
-        return json(res, 200, { ok: true, copied, skipped, conflicts, targetUid, warning });
+        const report = { copied, skipped, conflicts, failed, targetUid, warning, details };
+        if (failed === ids.length) return json(res, srcRows.length ? 500 : 404, { ok: false, ...report, error: details[0].error || '部分文件失败' });
+        return json(res, 200, { ok: true, ...report });
       } catch (e) {
-        return json(res, 500, { ok: false, error: e.message });
+        return json(res, 500, { ok: false, error: sanitizeSessionCopyError(e) });
       } finally { sessionCopyLocks.delete(copyOperation); }
     });
   }
@@ -13326,16 +13525,41 @@ function handleApi(req, res) {
         const matchedSet = new Set(before.map((row) => String(row.id || '')));
         const matchedIds = memberIds.filter((id) => matchedSet.has(String(id)));
         const matchedRows = before.filter((row) => matchedSet.has(String(row.id || '')));
+        const needsDatabaseBackup = PROFILE.kind === 'workbuddy' && matchedIds.length > 0;
         const cascaded = matchedIds.filter(id => !requestedSet.has(String(id))).length;
         const previewToken = crypto.createHash('sha256').update(JSON.stringify([
           scope, [...requestedSet].sort(), matchedRows.map(row => [String(row.id), String(row.user_id)]).sort((a, b) => a[0].localeCompare(b[0])),
         ])).digest('hex');
         if (body.preview === true) return json(res, 200, {
           ok: true, scope, total: matchedIds.length, cascaded,
-          accounts: new Set(matchedRows.map(row => String(row.user_id))).size, previewToken,
+          accounts: new Set(matchedRows.map(row => String(row.user_id))).size, previewToken, databaseBackup: needsDatabaseBackup,
         });
         if ((scope === 'lineage' || body.previewToken !== undefined) && body.previewToken !== previewToken) {
           return json(res, 409, { ok: false, error: '删除范围已变化，请重新预览并确认' });
+        }
+        // This confirmation only authorizes the affected rows from a failed
+        // backup attempt. It expires independently from the normal preview.
+        const backupConfirmation = expiresAt => crypto.createHmac('sha256', SESSION_DELETE_BACKUP_KEY)
+          .update('session-delete-backup:' + previewToken + ':' + expiresAt).digest();
+        if (body.backupFailureToken !== undefined) {
+          const token = typeof body.backupFailureToken === 'string' && /^(\d{13})\.([a-f0-9]{64})$/.exec(body.backupFailureToken);
+          if (!needsDatabaseBackup || !token || Number(token[1]) <= Date.now() ||
+              !crypto.timingSafeEqual(Buffer.from(token[2], 'hex'), backupConfirmation(token[1]))) {
+            return json(res, 409, { ok: false, error: '备份失败确认已失效，请重新预览并确认' });
+          }
+        } else if (needsDatabaseBackup) {
+          try {
+            const { rotationFailed } = await SESSION_DB.backupBeforeDelete(DATA_DIR, PROFILE.id, matchedIds.length);
+            if (rotationFailed) log('[sessions-delete] 会话数据库已备份，旧快照清理失败');
+          } catch (_) {
+            log('[sessions-delete] 会话数据库备份失败，等待用户确认');
+            const expiresAt = String(Date.now() + 5 * 60 * 1000);
+            return json(res, 409, {
+              ok: false, code: 'SESSION_DELETE_BACKUP_FAILED',
+              error: '会话数据库备份失败',
+              backupFailureToken: expiresAt + '.' + backupConfirmation(expiresAt).toString('hex'),
+            });
+          }
         }
         // 1) 先完成可重试的文件与规则清理；失败时保留 DB 记录作为重试锚点。
         const wbHome = PROFILE.dataRoot;

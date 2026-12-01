@@ -112,7 +112,8 @@ cp scripts/*-linux.sh "$COMMON_SCRIPTS/"
 cp -R scripts/builtin "$COMMON_SCRIPTS/builtin"
 cp -R scripts/builtin-overrides "$COMMON_SCRIPTS/builtin-overrides"
 cp scripts/assets/workdaddy-logo.svg scripts/assets/workdaddy-app-icon-source.svg \
-  scripts/assets/workbuddy-buddy-mark.svg "$COMMON_SCRIPTS/assets/"
+  scripts/assets/workbuddy-buddy-mark.svg scripts/assets/daddy-ai-logo.webp \
+  scripts/assets/daddy-ai-banner.webp "$COMMON_SCRIPTS/assets/"
 cp scripts/assets/workdaddy-icon-foreground.png \
   "$COMMON/usr/share/icons/hicolor/1024x1024/apps/workdaddy.png"
 chmod 755 "$COMMON_SCRIPTS/"*-linux.sh

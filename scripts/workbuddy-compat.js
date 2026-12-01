@@ -371,7 +371,7 @@
     return Object.keys(found).map(function (id) { return found[id]; });
   }
 
-  function findModernQueueAdapter(doc) {
+  function findModernWorkBuddyAdapter(doc, matches) {
     if (!doc || typeof doc.querySelector !== 'function') return null;
     try {
       var root = doc.querySelector('#root > div') || doc.querySelector('#root');
@@ -384,7 +384,7 @@
         var seen = 0;
         while (fiber && seen++ < 400) {
           var props = fiber.memoizedProps;
-          if (props && hasQueueMethods(props.adapter)) return { kind: 'modern', adapter: props.adapter };
+          if (props && matches(props.adapter)) return props.adapter;
           fiber = fiber.return;
         }
         var children = element && element.children || [];
@@ -392,6 +392,36 @@
       }
     } catch (_) {}
     return null;
+  }
+
+  function findModernQueueAdapter(doc) {
+    var adapter = findModernWorkBuddyAdapter(doc, hasQueueMethods);
+    return adapter ? { kind: 'modern', adapter: adapter } : null;
+  }
+
+  function findStartupAutoUpdateSettings(doc) {
+    var adapter = findModernWorkBuddyAdapter(doc, function (candidate) {
+      return candidate && typeof candidate.saveStartupForceAutoUpdate === 'function' &&
+        candidate.daemonClient && typeof candidate.daemonClient.configGet === 'function';
+    });
+    if (!adapter) return null;
+    var client = adapter.daemonClient;
+    return {
+      async isDisabled() {
+        var user = await client.configGet('startupForceAutoUpdate');
+        if (typeof user === 'boolean') return !user;
+        var cached = await client.configGet('startupForceAutoUpdateSystemDefault');
+        var product = typeof client.getProductConfiguration === 'function' ? await client.getProductConfiguration() : null;
+        // WorkBuddy resolves the product feature ahead of the cached and bundled defaults.
+        var remote = product && product.productFeatures && product.productFeatures.StartupForceAutoUpdateDefault;
+        if (typeof remote === 'boolean') return !remote;
+        if (typeof cached === 'boolean') return !cached;
+        return !!(product && product.updates && product.updates.startupForceAutoUpdate === false);
+      },
+      async setDisabled(disabled) {
+        await adapter.saveStartupForceAutoUpdate({ enabled: !disabled });
+      },
+    };
   }
 
   function findLegacyQueueAdapter(doc) {
@@ -669,6 +699,7 @@
     findLegacyQueueAdapter: findLegacyQueueAdapter,
     findModernQueueAdapter: findModernQueueAdapter,
     findQueueAdapter: findQueueAdapter,
+    findStartupAutoUpdateSettings: findStartupAutoUpdateSettings,
     findSessionsResource: findSessionsResource,
     findConversationActivationApi: findConversationActivationApi,
     findConversationListRecords: findConversationListRecords,

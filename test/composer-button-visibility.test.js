@@ -16,23 +16,32 @@ function harness() {
       style: {}, children: [], isConnected: true, parentElement: null,
       classList: { add: value => classes.add(value), remove: value => classes.delete(value), contains: value => classes.has(value) },
       getBoundingClientRect() { return this.hidden ? { width: 0, height: 0 } : { width: 200, height: 32, left: 400, top: 600, bottom: 632 }; },
+      get firstChild() { return this.children[0] || null; },
+      get nextSibling() { return this.parentElement?.children[this.parentElement.children.indexOf(this) + 1] || null; },
       closest() { return this.scope || null; },
       querySelectorAll() { return []; },
       appendChild(child) { this.insertBefore(child, null); },
-      insertBefore(child) {
-        if (child.parentElement) child.parentElement.children = child.parentElement.children.filter(value => value !== child);
+      remove() {
+        if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(value => value !== this);
+        this.parentElement = null;
+      },
+      insertBefore(child, before) {
+        child.remove();
+        const index = before ? this.children.indexOf(before) : this.children.length;
+        assert.notEqual(index, -1);
         child.parentElement = this;
-        this.children.push(child);
+        this.children.splice(index, 0, child);
       },
     };
   }
-  const page = { toolbar: null, mic: null, editor: null, welcome: false };
+  const page = { toolbar: null, mic: null, editor: null, welcome: false, welcomeToolbar: null };
   const document = {
     body: element(),
     querySelector(selector) {
       if (selector === '.voice-mic-wrap') return page.mic;
       if (selector === 'div.cr-input-toolbar__right') return page.toolbar;
       if (selector === '.wb-home-page') return page.welcome ? {} : null;
+      if (selector === '.wb-home-composer .cr-input-toolbar > .cr-input-toolbar__right') return page.welcomeToolbar;
       return null;
     },
     querySelectorAll() { return []; },
@@ -81,6 +90,55 @@ test('conversation → login → conversation hides and restores the same button
   assert.equal(h.context.exploreBtn.style.display, 'flex');
   assert.equal(h.context.stashBtn.style.display, 'flex');
   assert.equal(h.context.exploreBtn.parentElement, h.page.toolbar);
+});
+
+test('the new conversation toolbar shows only quick phrases and honors its switch', () => {
+  const h = harness();
+  h.page.welcome = true;
+  h.page.welcomeToolbar = h.element();
+  h.page.toolbar = h.element();
+  h.page.editor = h.element();
+  h.page.editor.hasContent = true;
+  const model = h.element(), send = h.element();
+  h.page.welcomeToolbar.appendChild(model);
+  h.page.welcomeToolbar.appendChild(send);
+  h.sync();
+  h.sync();
+  assert.equal(h.page.welcomeToolbar.children.length, 3);
+  assert.equal(h.page.welcomeToolbar.children[0], h.context.exploreBtn);
+  assert.deepEqual(h.page.welcomeToolbar.children.slice(1), [model, send]);
+  assert.equal(h.context.exploreBtn.classList.contains('wbs-stash-inline-inline'), true);
+  assert.equal(h.context.exploreBtn.style.display, 'flex');
+  assert.equal(h.context.stashBtn.parentElement, null);
+  assert.equal(h.context.stashBtn.style.display, 'none');
+  h.context.sessState.phrase = false;
+  h.sync();
+  assert.equal(h.context.exploreBtn.style.display, 'none');
+  assert.equal(h.context.stashBtn.style.display, 'none');
+  h.context.sessState.phrase = true;
+  h.page.welcomeToolbar.visibility = 'hidden';
+  h.sync();
+  assert.equal(h.context.exploreBtn.style.display, 'none');
+  assert.equal(h.page.toolbar.children.length, 0);
+});
+
+test('home → conversation → home reuses the quick phrase button and hides stash on home', () => {
+  const h = harness();
+  const home = h.page.welcomeToolbar = h.element();
+  const chat = h.page.toolbar = h.element();
+  h.page.welcome = true;
+  h.page.editor = h.element();
+  h.page.editor.hasContent = true;
+  h.sync();
+  assert.equal(h.context.exploreBtn.parentElement, home);
+  h.page.welcome = false;
+  h.sync();
+  assert.deepEqual(chat.children, [h.context.stashBtn, h.context.exploreBtn]);
+  assert.equal(h.context.stashBtn.style.display, 'flex');
+  h.page.welcome = true;
+  h.sync();
+  assert.deepEqual(home.children, [h.context.exploreBtn]);
+  assert.equal(h.context.stashBtn.style.display, 'none');
 });
 
 for (const visibility of ['zero size', 'hidden', 'detached']) {

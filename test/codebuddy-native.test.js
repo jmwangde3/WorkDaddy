@@ -68,3 +68,92 @@ test('native session changes persist before notifying both renderer generations,
   s._sessions.set('fixture',{...next,status:'Working'});
   await assert.rejects(writeNativeSessions.call(s,[{id:'fixture',before:s._sessions.get('fixture'),after:null}]),/正在运行/);
 });
+
+const LEGACY_LIST = 'codebuddy:getSession';
+const V2_LIST = 'codebuddy:sessionBus:v2:list';
+
+function sessionInspector(channels, receiver) {
+  const calls = [];
+  let onPause;
+  return {
+    calls,
+    get pauseListener() { return onPause; },
+    setPause(listener) { onPause = listener; },
+    async send(method, params = {}) {
+      calls.push({ method, params });
+      switch (method) {
+        case 'Runtime.evaluate': {
+          const channel = [...channels].find(name => params.expression.includes(name));
+          return { result: channel ? { type: 'function', objectId: 'handler' } : { type: 'undefined' } };
+        }
+        case 'Runtime.getProperties':
+          if (params.objectId === 'handler') return { internalProperties: [{ name: '[[Scopes]]', value: { objectId: 'scopes' } }] };
+          if (params.objectId === 'scopes') return { result: [{ value: { description: 'Closure', objectId: 'closure' } }] };
+          if (params.objectId === 'closure') return { result: [{ value: { type: 'function', objectId: 'callback' } }] };
+          break;
+        case 'Debugger.setBreakpointOnFunctionCall':
+          assert.equal(params.objectId, 'callback');
+          return { breakpointId: 'fixture-breakpoint' };
+        case 'Debugger.evaluateOnCallFrame':
+          assert.equal(params.expression, 'this');
+          return { result: { objectId: 'receiver' } };
+        case 'Runtime.callFunctionOn':
+          if (params.objectId === 'callback') {
+            onPause({ hitBreakpoints: ['fixture-breakpoint'], callFrames: [{ callFrameId: 'frame' }] });
+            return { result: { type: 'undefined' } };
+          }
+          assert.equal(params.objectId, 'receiver');
+          const check = Function('return (' + params.functionDeclaration + ')')();
+          return { result: { value: check.call(receiver) } };
+        case 'Debugger.enable':
+        case 'Debugger.resume':
+        case 'Debugger.removeBreakpoint':
+        case 'Debugger.disable':
+        case 'Runtime.releaseObjectGroup':
+          return {};
+      }
+      assert.fail('Unexpected inspector command ' + method);
+    },
+  };
+}
+
+const v2WritableReceiver = () => ({
+  _sessions: new Map(), _newSessions: new Set(),
+  _db: { updateItems() {} }, enqueueV2Write() {}, broadcastV2() {}, nextV2Revision() {},
+});
+
+test('session discovery handles a v2-only registry without invoking any mutation channel', async () => {
+  const { findSessionService } = require('../scripts/codebuddy-native');
+  const inspector = sessionInspector([V2_LIST], v2WritableReceiver());
+  const service = await findSessionService(inspector.send, inspector.setPause);
+  assert.deepEqual(service, { objectId: 'receiver', writable: true });
+  const probes = inspector.calls.filter(call => call.method === 'Runtime.evaluate');
+  assert.equal(probes.length, 2);
+  assert.match(probes[0].params.expression, /codebuddy:getSession/);
+  assert.match(probes[1].params.expression, /codebuddy:sessionBus:v2:list/);
+  const invocation = inspector.calls.find(call => call.method === 'Runtime.callFunctionOn' && call.params.objectId === 'callback');
+  assert.deepEqual(invocation.params.arguments, [{ value: {} }]);
+  assert.ok(inspector.calls.some(call => call.method === 'Debugger.removeBreakpoint'));
+  assert.equal(inspector.pauseListener, null);
+});
+
+test('legacy discovery stays supported and an unverified v2 write interface is read-only', async () => {
+  const { findSessionService } = require('../scripts/codebuddy-native');
+  const old = sessionInspector([LEGACY_LIST], { ...v2WritableReceiver(), broadcastV2: undefined, notifyAgentManager() {} });
+  assert.deepEqual(await findSessionService(old.send, old.setPause), { objectId: 'receiver', writable: true });
+  const newReadOnly = sessionInspector([V2_LIST], { _sessions: new Map() });
+  assert.deepEqual(await findSessionService(newReadOnly.send, newReadOnly.setPause), { objectId: 'receiver', writable: false });
+});
+
+test('unknown session interfaces surface a specific, safe compatibility error', async () => {
+  const { findSessionService } = require('../scripts/codebuddy-native');
+  const { sanitizeSessionCopyError } = require('../scripts/session-copy-error');
+  for (const channels of [[], [V2_LIST]]) {
+    const inspector = sessionInspector(channels, { unrecognized: [] });
+    await assert.rejects(findSessionService(inspector.send, inspector.setPause), error => {
+      assert.match(error.message, /当前 CodeBuddy 版本.*会话服务不兼容/);
+      assert.equal(sanitizeSessionCopyError(error), error.message);
+      return true;
+    });
+  }
+});

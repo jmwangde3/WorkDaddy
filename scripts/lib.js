@@ -156,12 +156,26 @@ function wdCompatWindowsExeCandidates(options = {}) {
   const localAppData = String(options.localAppData || process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'));
   const profileId = String(options.profileId || process.env.WBSWITCH_PROFILE || 'workbuddy-cn').trim().toLowerCase();
   const configured = String(options.configured || '').trim();
-  const candidates = [];
+  const programFiles = options.programFiles || process.env.ProgramW6432 || process.env.ProgramFiles || 'C:\\Program Files';
+  const installRoot = pathApi.join(programFiles, 'WorkBuddy');
+  const versioned = pathApi.join(installRoot, 'versions');
   // CodeBuddy cannot expose WorkBuddy's storage binding. Keep both official
   // WorkBuddy binaries available as key providers when importing their
   // encrypted account backups into a CodeBuddy profile.
-  if (profileId === 'workbuddy-cn' || profileId === 'workbuddy-ai') {
-    if (configured) candidates.push(configured);
+  const candidates = [];
+  const fileSystem = options.fs || fs;
+  let versions = [];
+  try { versions = fileSystem.readdirSync(versioned, { withFileTypes: true }); } catch (_) {}
+  versions = versions.filter(entry => entry.isDirectory() && /^\d+(?:\.\d+)+$/.test(entry.name));
+  versions.sort((a, b) => b.name.localeCompare(a.name, 'en', { numeric: true }));
+  for (const version of versions) {
+    const exe = pathApi.join(versioned, version.name, 'WorkBuddy-app.exe');
+    try { if (fileSystem.lstatSync(exe).isFile()) candidates.push(exe); } catch (_) {}
+  }
+  if (configured && (profileId === 'workbuddy-cn' || profileId === 'workbuddy-ai')) {
+    const topLevelLauncher = pathApi.join(installRoot, 'WorkBuddy.exe').toLowerCase();
+    // Versioned installs use a launcher that does not forward Node arguments.
+    if (!candidates.length || pathApi.normalize(configured).toLowerCase() !== topLevelLauncher) candidates.unshift(configured);
   }
   candidates.push(
     pathApi.join(localAppData, 'Programs', 'WorkBuddy', 'WorkBuddy.exe'),
@@ -683,6 +697,48 @@ function readOfficialModel(file = workbuddyModelsFile(), index) {
   return model;
 }
 
+function normalizeCustomModel(input) {
+  const id = typeof input?.id === 'string' ? input.id.trim() : '';
+  if (!id || id.length > 256 || /[\x00-\x1f\x7f]/.test(id)) throw new Error('请填写有效的模型 ID');
+  const apiKey = typeof input?.apiKey === 'string' ? input.apiKey.trim() : '';
+  if (!apiKey || apiKey.length > 4096 || !/^[\x21-\x7e]+$/.test(apiKey)) throw new Error('请填写有效的 API Key');
+
+  const address = typeof input?.url === 'string' ? input.url.trim() : '';
+  let url;
+  try {
+    if (address.length > 2048 || !/^https?:\/\//i.test(address) || /[\s?#\\]/.test(address)) throw new Error();
+    url = new URL(address);
+    if (url.username || url.password) throw new Error();
+    const base = url.pathname.replace(/\/+$/, '');
+    if (/\/(?:responses|messages)$/i.test(base)) throw new Error();
+    url.pathname = /\/chat\/completions$/i.test(base) ? base : (base || '/v1') + '/chat/completions';
+  } catch (_) {
+    throw new Error('接口地址需为不含凭据或查询参数的 OpenAI 兼容 HTTP(S) 地址');
+  }
+
+  return {
+    id, name: id, vendor: 'Custom', url: url.toString(), apiKey, useCustomProtocol: false,
+    supportsToolCall: input.supportsToolCall !== false,
+    supportsImages: input.supportsImages === true,
+    supportsReasoning: input.supportsReasoning === true,
+  };
+}
+
+function addCustomModel(file, input) {
+  const model = normalizeCustomModel(input);
+  let parsed;
+  try { parsed = readModelsFile(file); }
+  catch (_) { throw new Error('无法读取当前模型配置'); }
+  const sameId = entry => String(entry?.id || entry?.name || '').trim() === model.id;
+  const index = parsed.models.findIndex(sameId);
+  if (index >= 0 && input.replace !== true) return { confirmationRequired: true };
+  const next = parsed.models.filter(entry => !sameId(entry));
+  next.splice(index < 0 ? next.length : index, 0, model);
+  try { writeModelsFile(parsed, next); }
+  catch (_) { throw new Error('无法写入模型配置'); }
+  return { replaced: index >= 0 };
+}
+
 function deleteOfficialModels(file = workbuddyModelsFile(), indexes) {
   const parsed = readModelsFile(file);
   const positions = Array.isArray(indexes)
@@ -846,6 +902,42 @@ function canonicalWorkspace(cwd) {
   // Windows filesystem matching is case-insensitive, but this key is also
   // displayed to users and must retain WorkBuddy's original path spelling.
   return value;
+}
+
+async function readWorkspaceDisplayNames(dataRoot, paths) {
+  const names = new Map();
+  if (!paths.length) return names;
+  let store;
+  try {
+    store = JSON.parse(await fs.promises.readFile(path.join(dataRoot, 'workspace-display-names.json'), 'utf8'));
+  } catch (_) {
+    // WorkBuddy may not have a name store yet, or may be rewriting it.
+    return names;
+  }
+  if (!store || !store.workspaces || typeof store.workspaces !== 'object') return names;
+
+  function workspacePathKey(cwd) {
+    if (typeof cwd !== 'string') return '';
+    const key = cwd.trim().replace(/\\/g, '/');
+    // Match WorkBuddy's case folding for drive-letter paths.
+    return (/^[a-z]:\//i.test(key) ? key.toLowerCase() : key).replace(/\/+$/, '');
+  }
+
+  const byPath = new Map();
+  for (const entry of Object.values(store.workspaces)) {
+    if (!entry || typeof entry.displayName !== 'string') continue;
+    const key = workspacePathKey(entry.path);
+    const name = entry.displayName.trim();
+    if (!key || !name) continue;
+    const updatedAt = Number.isFinite(entry.updatedAt) ? entry.updatedAt : 0;
+    const existing = byPath.get(key);
+    if (!existing || updatedAt > existing.updatedAt) byPath.set(key, { name, updatedAt });
+  }
+  for (const cwd of paths) {
+    const entry = byPath.get(workspacePathKey(cwd));
+    if (entry) names.set(cwd, entry.name);
+  }
+  return names;
 }
 
 function ensureAutoCopyMeta(meta) {
@@ -1827,11 +1919,12 @@ function resolveAuthTarget(dataDir, uid, authJson) {
   const canonical = channelMatches.find((item) => AUTH_FILE && samePath(item.file, AUTH_FILE));
   if (canonical) return canonical.file;
   if (channelMatches.length === 1) return channelMatches[0].file;
-  const legacyRecord = String(record.accountId || record.uid || '') === String(uid) &&
-    !record.authFileName && !record.authDomain && !record.authIssuer;
-  // legacy 账号（动态发现上线前备份）没有属于自己的文件记录，其唯一正确的落点就是
-  // 官方固定登录文件（AUTH_FILE）；无论该文件当前是否被占用，用户显式切换即意图覆盖。
-  if (legacyRecord && AUTH_FILE) return AUTH_FILE;
+  const knownAccount = String(record.accountId || record.uid || '') === String(uid);
+  // 跨机导入与旧版备份都可能没有文件绑定。认证数据通过当前 profile 校验后，
+  // 可以创建该 profile 的固定登录文件，但不能覆盖未通过校验的现有文件。
+  if (knownAccount && !record.authFileName && AUTH_FILE && !fs.lstatSync(AUTH_FILE, { throwIfNoEntry: false })) {
+    return AUTH_FILE;
+  }
   throw new Error('账号缺少已确认的登录文件名，拒绝猜测写入目标');
 }
 
@@ -2021,7 +2114,7 @@ function switchTo(dataDir, uid, log = () => {}) {
   migrateLegacyDataDir(dataDir, log);
   migrateAccountIdentities(dataDir);
   // 不再用「当前 auth 目录是否 ambiguous」一票否决：切换写入的目标文件由
-  // resolveAuthTarget 精确决定（meta.json 记录 / 唯一 uid 匹配），目标无法唯一
+  // resolveAuthTarget 精确决定（固定登录位 / meta.json 记录 / 唯一匹配），目标无法唯一
   // 确定时它自己会拒绝，避免历史 lastLogin 残留导致已登录账号切不回去。
   const src = backupPath(dataDir, uid);
   if (!fs.existsSync(src)) {
@@ -2037,6 +2130,9 @@ function switchTo(dataDir, uid, log = () => {}) {
   if (!target) throw new Error('未找到该账号已记录的登录文件名，拒绝猜测写入目标');
   const tmp = target + '.wbswitch.tmp';
   try {
+    if (DYNAMIC_AUTH_DISCOVERY && samePath(target, AUTH_FILE)) {
+      fs.mkdirSync(authDir(), { recursive: true, mode: 0o700 });
+    }
     fs.writeFileSync(tmp, raw, { mode: 0o600 });
     fs.renameSync(tmp, target);
     fs.chmodSync(target, 0o600);
@@ -2128,6 +2224,8 @@ module.exports = {
   checkinDisplayValue,
   listOfficialModels,
   readOfficialModel,
+  normalizeCustomModel,
+  addCustomModel,
   readModelBackup,
   deleteOfficialModels,
   listModelBackups,
@@ -2147,6 +2245,7 @@ module.exports = {
   readAuthFile,
   updateMeta,
   canonicalWorkspace,
+  readWorkspaceDisplayNames,
   getAutoCopyRules,
   dedupeAutoCopySessionRows,
   setAutoCopyRule,

@@ -19,6 +19,35 @@ function tempDb() {
   return { dir, file: path.join(dir, 'sessions.db') };
 }
 
+test('a rebased session database and its backup share the WAL path and reject child links', async t => {
+  const { dir } = tempDb();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const data = path.join(dir, 'data');
+  fs.mkdirSync(data);
+  let profile = { kind: 'workbuddy', dataRoot: data, sessionDb: path.join(data, 'workbuddy.db'), sessionDbRoot: data };
+  if (process.platform === 'win32') {
+    const junction = path.join(dir, 'junction');
+    fs.symlinkSync(data, junction, 'junction');
+    const { resolveWorkBuddySessionPaths } = require('../scripts/profiles.js');
+    profile = resolveWorkBuddySessionPaths({ ...profile, dataRoot: junction, sessionDb: path.join(junction, 'workbuddy.db') });
+    assert.equal(profile.sessionDb, path.join(fs.realpathSync(data), 'workbuddy.db'));
+  }
+  const adapter = createSessionDb({ dbPath: profile.sessionDb, managedRoot: profile.sessionDbRoot });
+  await adapter.run('PRAGMA journal_mode=WAL');
+  await adapter.run('CREATE TABLE sessions (id TEXT PRIMARY KEY)');
+  await adapter.run('INSERT INTO sessions VALUES (?)', ['session-1']);
+  await adapter.backupBeforeDelete(dir, 'workbuddy-cn', 1);
+  const backupDir = path.join(dir, 'session-delete-backups', 'workbuddy-cn');
+  const snapshot = createSessionDb({ dbPath: path.join(backupDir, fs.readdirSync(backupDir)[0]) });
+  assert.deepEqual(await snapshot.all('SELECT id FROM sessions'), [{ id: 'session-1' }]);
+  const linked = path.join(profile.dataRoot, 'linked.db');
+  try { fs.symlinkSync(profile.sessionDb, linked, 'file'); }
+  catch (error) { if (error.code === 'EPERM' || error.code === 'EACCES') return t.diagnostic('file symlinks require Windows developer mode'); throw error; }
+  const unsafe = createSessionDb({ dbPath: linked, managedRoot: profile.sessionDbRoot });
+  await assert.rejects(unsafe.all('SELECT id FROM sessions'), /符号链接/);
+  await assert.rejects(unsafe.backupBeforeDelete(path.join(dir, 'backups'), 'workbuddy-cn', 1), /符号链接/);
+});
+
 function generatedTextCorpus() {
   const alphabet = ['a', 'Z', '0', "'", '"', '`', '[', ']', '?', '-', '/', '*', '|', '\n', '\r', '\t', '雪', '🙂'];
   const values = ['', "'", '??', '-- comment', '/* block */', '雪🙂tail'];
@@ -228,6 +257,55 @@ test('CLI fallback encodes text as UTF-8 hex and fails clearly without -json sup
   });
   await assert.rejects(adapter.all('SELECT 1'), /不支持 -json/);
 });
+
+for (const disableNodeSqlite of [false, true]) {
+  test('pre-delete snapshot includes WAL changes and retains three complete copies (' + (disableNodeSqlite ? 'CLI' : 'native') + ')', async (t) => {
+    let sqlite;
+    try { sqlite = require('node:sqlite'); } catch (_) { return t.skip('node:sqlite fixture writer unavailable'); }
+    const sqliteCommand = process.env.WORKDADDY_SQLITE3 || 'sqlite3';
+    if (disableNodeSqlite && spawnSync(sqliteCommand, ['--version'], { windowsHide: true }).status !== 0) {
+      return t.skip('sqlite3 CLI not found on PATH');
+    }
+    if (!disableNodeSqlite && typeof sqlite.backup !== 'function') return t.skip('node:sqlite backup unavailable');
+    const { dir, file } = tempDb();
+    const writer = new sqlite.DatabaseSync(file);
+    t.after(() => { writer.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+    writer.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE sessions (id INTEGER PRIMARY KEY); PRAGMA wal_checkpoint(TRUNCATE);');
+    writer.prepare('INSERT INTO sessions VALUES (?)').run(42);
+    assert.ok(fs.statSync(file + '-wal').size > 32);
+    const adapter = createSessionDb({ dbPath: file, disableNodeSqlite, sqliteCommand });
+    const dataDir = path.join(dir, 'data dir');
+    fs.mkdirSync(dataDir);
+    for (const count of [1, 2, 3, 4]) await adapter.backupBeforeDelete(dataDir, 'workbuddy-cn', count);
+    const root = path.join(dataDir, 'session-delete-backups');
+    const otherProfile = path.join(root, 'workbuddy-ai');
+    fs.mkdirSync(otherProfile);
+    const marker = path.join(otherProfile, 'existing.db');
+    fs.writeFileSync(marker, 'other profile');
+    const snapshots = path.join(root, 'workbuddy-cn');
+    fs.writeFileSync(path.join(snapshots, 'manual.db'), 'unmanaged');
+    await adapter.backupBeforeDelete(dataDir, 'workbuddy-cn', 5);
+    const names = fs.readdirSync(snapshots).filter(name => name !== 'manual.db');
+    assert.equal(names.length, 3);
+    assert.deepEqual(names.map(name => Number(/-(\d+)-sessions-/.exec(name)[1])).sort(), [3, 4, 5]);
+    assert.ok(fs.existsSync(marker));
+    const missing = createSessionDb({ dbPath: path.join(dir, 'missing.db'), disableNodeSqlite, sqliteCommand });
+    await assert.rejects(missing.backupBeforeDelete(dataDir, 'workbuddy-cn', 6));
+    assert.deepEqual(fs.readdirSync(snapshots).sort(), [...names, 'manual.db'].sort(), 'failed backup leaves no staging or rotation');
+    writer.exec('DELETE FROM sessions');
+    for (const name of names) {
+      const snapshot = path.join(snapshots, name);
+      if (process.platform !== 'win32') assert.equal(fs.statSync(snapshot).mode & 0o077, 0);
+      const result = new sqlite.DatabaseSync(snapshot, { readOnly: true });
+      try {
+        assert.equal(result.prepare('SELECT id FROM sessions').get().id, 42);
+        assert.equal(result.prepare('PRAGMA quick_check').get().quick_check, 'ok');
+        assert.equal(result.prepare('PRAGMA journal_mode').get().journal_mode, 'delete');
+      } finally { result.close(); }
+    }
+    assert.deepEqual(fs.readdirSync(snapshots).sort(), [...names, 'manual.db'].sort(), 'opening a snapshot needs no WAL sidecars');
+  });
+}
 
 test('session ID batches validate raw input, cap work, and deduplicate in order', () => {
   assert.deepEqual(normalizeSessionIdBatch(['a', 'a', 'b', 'a', 'c']), ['a', 'b', 'c']);

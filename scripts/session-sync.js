@@ -973,7 +973,8 @@ async function existingHashAsync(file) {
 
 async function applySnapshotAsync(source, target, options) {
   const { backupRoot, commit = async () => {}, guard = async () => {}, missingOnly = false,
-    onProgress = () => {} } = options;
+    onProgress = () => {}, onTransferProgress } = options;
+  const chunkSize = 1024 * 1024;
   const repairIdentityOnly = options[RUNTIME_IDENTITY_REPAIR] === true && source === target;
   if (source.root !== target.root || (source.id === target.id && !repairIdentityOnly)) throw Error('无效的会话同步目标');
   const changes = [];
@@ -994,19 +995,19 @@ async function applySnapshotAsync(source, target, options) {
     if (!source.files.has(key)) changes.push({ key, relative: file.relative, bytes: null, sourceFile: null, hash: null, size: 0 });
   }
   if (repairIdentityOnly && !changes.length) return { copied: 0, copiedBytes: 0, totalBytes: target.totalBytes };
+  const transferTotal = onTransferProgress ? changes.reduce((total, change) => total + change.size, 0) : 0;
+  let transferred = 0;
+  const reportTransfer = bytes => {
+    if (!transferTotal) return;
+    transferred = Math.min(transferTotal, transferred + bytes);
+    onTransferProgress({ bytes: transferred, totalBytes: transferTotal });
+  };
+  reportTransfer(0);
   const backupEntries = changedTargetFiles(changes, target);
   await guard();
   if (!await unchangedAsync(source) || !await unchangedAsync(target)) throw Error('会话文件正在变化，请稍后重试');
   await fs.promises.mkdir(backupRoot, { recursive: true, mode: 0o700 });
   const backup = await fs.promises.mkdtemp(path.join(backupRoot, 'sync-'));
-  await fs.promises.chmod(backup, 0o700);
-  for (const [key, file] of backupEntries) {
-    const filePath = await safePathAsync(backup, 'files/' + key);
-    await fs.promises.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    await fs.promises.copyFile(file.sourcePath, filePath, fs.constants.COPYFILE_EXCL);
-    await fs.promises.chmod(filePath, 0o600);
-    if ((await hashFileAsync(filePath)).hash !== file.hash) throw Error('会话备份校验失败');
-  }
   const journal = {
     version: 1, sourceId: source.id, targetId: target.id, status: 'prepared', metadata: options.metadata || null,
     files: backupEntries.map(([key, file]) => ({ key, relative: file.relative, mode: file.mode, mtimeMs: file.mtimeMs })),
@@ -1014,7 +1015,21 @@ async function applySnapshotAsync(source, target, options) {
   };
   const journalFile = path.join(backup, 'journal.json');
   const save = () => fs.promises.writeFile(journalFile, JSON.stringify(journal), { mode: 0o600 });
-  await save();
+  try {
+    await fs.promises.chmod(backup, 0o700);
+    for (const [key, file] of backupEntries) {
+      const filePath = await safePathAsync(backup, 'files/' + key);
+      await fs.promises.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+      await fs.promises.copyFile(file.sourcePath, filePath, fs.constants.COPYFILE_EXCL);
+      await fs.promises.chmod(filePath, 0o600);
+      if ((await hashFileAsync(filePath)).hash !== file.hash) throw Error('会话备份校验失败');
+    }
+    await save();
+  } catch (error) {
+    // No live files have changed yet. A retry should not retain a partial backup.
+    await removeSyncBackupAsync(backup);
+    throw error;
+  }
   const expected = new Map([...target.files].map(([key, file]) => [key, file.hash]));
   for (const change of changes) {
     if (change.hash === null) expected.delete(change.key);
@@ -1044,22 +1059,31 @@ async function applySnapshotAsync(source, target, options) {
         await fs.promises.mkdir(path.dirname(file), { recursive: true });
         const staged = path.join(path.dirname(file), '.wbs-sync-' + crypto.randomUUID());
         try {
-          if (change.rebind) await pipeline(
-            Readable.from(reboundTranscript(change.sourceFile, source.aliases, target.id)),
-            fs.createWriteStream(staged, { mode: change.mode || 0o600, flags: 'wx' })
-          );
-          else if (change.bytes) await fs.promises.writeFile(staged, change.bytes, { mode: change.mode || 0o600, flag: 'wx' });
-          else await fs.promises.copyFile(change.sourceFile.sourcePath, staged, fs.constants.COPYFILE_EXCL);
+          const mode = change.mode || 0o600;
+          if (change.bytes) {
+            await fs.promises.writeFile(staged, change.bytes, { mode, flag: 'wx' });
+            reportTransfer(change.size);
+          } else if (change.rebind || (onTransferProgress && change.size > chunkSize)) {
+            const payload = change.rebind ? Readable.from(reboundTranscript(change.sourceFile, source.aliases, target.id))
+              : fs.createReadStream(change.sourceFile.sourcePath, { highWaterMark: chunkSize });
+            await pipeline(payload, async function* (chunks) {
+              for await (const chunk of chunks) {
+                yield chunk;
+                reportTransfer(Buffer.byteLength(chunk));
+              }
+            }, fs.createWriteStream(staged, { mode, flags: 'wx' }));
+          } else {
+            await fs.promises.copyFile(change.sourceFile.sourcePath, staged, fs.constants.COPYFILE_EXCL);
+            reportTransfer(change.size);
+          }
           if ((await hashFileAsync(staged)).hash !== change.hash) throw Error('会话文件校验失败');
           await fs.promises.chmod(staged, change.mode || 0o600);
           await fs.promises.utimes(staged, new Date(change.mtimeMs), new Date(change.mtimeMs));
           await fs.promises.rename(staged, file);
-          // Report only after the published target has been replaced. The
-          // daemon uses this to update the live "actual written" counter.
-          if (change.hash !== null) await onProgress({ bytes: change.size, relative: change.relative });
         } finally { try { await fs.promises.unlink(staged); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
       }
       applied.push(change);
+      if (change.hash !== null) await onProgress({ bytes: change.size, relative: change.relative });
     }
     await verifyPublished();
     await commit(verifyPublished);

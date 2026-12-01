@@ -243,6 +243,68 @@ test('missing filename metadata refuses a switch instead of falling back to a gu
   }
 });
 
+function transferAccounts(f, profile, operation, body) {
+  return run(f.root, f.dataDir, `
+    const fs = require('node:fs');
+    const vm = require('node:vm');
+    const transfer = require(${JSON.stringify(path.join(__dirname, '..', 'scripts', 'secure-transfer.js'))});
+    const source = fs.readFileSync(${JSON.stringify(path.join(__dirname, '..', 'scripts', 'daemon.js'))}, 'utf8');
+    const start = source.indexOf("  if (req.method === 'POST' && p === '/api/accounts/export')");
+    const end = source.indexOf('  // 清空输入框', start);
+    const route = '(async () => {' + source.slice(start, end) + '})()';
+    vm.runInNewContext(route, {
+      ...lib, ...transfer, fs, DATA_DIR: process.env.WBSWITCH_DATA_DIR,
+      req: { method: 'POST' }, p: ${JSON.stringify('/api/accounts/' + operation)}, res: {},
+      readBody: async () => (${JSON.stringify(body)}), log() {}, json: (_, status, value) => value,
+    }).then(result => process.stdout.write(JSON.stringify(result)));
+  `, profile);
+}
+
+for (const [profile, origin, filename] of [
+  ['workbuddy-cn', 'https://www.workbuddy.cn', 'workbuddy-desktop.info'],
+  ['workbuddy-ai', 'https://www.workbuddy.ai', 'workbuddy-desktop-ai.info'],
+]) {
+  test(`${profile} switches an account imported from another machine with no local login file`, (t) => {
+    const source = fixture();
+    const target = fixture();
+    t.after(() => {
+      fs.rmSync(source.root, { recursive: true, force: true });
+      fs.rmSync(target.root, { recursive: true, force: true });
+    });
+    const password = 'fixture-password';
+    fs.writeFileSync(path.join(source.authDir, filename), JSON.stringify(auth('imported', origin)));
+    run(source.root, source.dataDir, 'lib.backupCurrent(process.env.WBSWITCH_DATA_DIR)', profile);
+    const exported = transferAccounts(source, profile, 'export', { password });
+    assert.equal(exported.count, 1, exported.error);
+    const imported = transferAccounts(target, profile, 'import', { password, content: exported.content });
+    assert.deepEqual(imported.imported, ['imported'], imported.error);
+
+    const canonical = path.join(target.authDir, filename);
+    const metaFile = path.join(target.dataDir, 'meta.json');
+    assert.equal(JSON.parse(fs.readFileSync(metaFile, 'utf8')).accounts.imported.authFileName, '');
+    const switchCode = `try {
+      const switched = lib.switchTo(process.env.WBSWITCH_DATA_DIR, 'imported');
+      process.stdout.write(JSON.stringify({ uid: switched.uid, file: switched.authFile }));
+    } catch (e) { process.stdout.write(JSON.stringify({ error: e.message })); }`;
+
+    fs.writeFileSync(canonical, '{incomplete');
+    const refused = run(target.root, target.dataDir, switchCode, profile);
+    assert.match(refused.error, /拒绝/);
+    assert.equal(fs.readFileSync(canonical, 'utf8'), '{incomplete');
+    fs.unlinkSync(canonical);
+
+    if (profile === 'workbuddy-cn') fs.rmdirSync(target.authDir);
+    else fs.writeFileSync(path.join(target.authDir, 'workbuddy-desktop.info'), JSON.stringify(auth('other-profile', 'https://www.workbuddy.cn')));
+    const switched = run(target.root, target.dataDir, switchCode, profile);
+    assert.deepEqual(switched, { uid: 'imported', file: canonical });
+    assert.equal(JSON.parse(fs.readFileSync(canonical, 'utf8')).account.uid, 'imported');
+    assert.equal(JSON.parse(fs.readFileSync(metaFile, 'utf8')).accounts.imported.authFileName, filename);
+    if (profile === 'workbuddy-ai') {
+      assert.equal(JSON.parse(fs.readFileSync(path.join(target.authDir, 'workbuddy-desktop.info'), 'utf8')).account.uid, 'other-profile');
+    }
+  });
+}
+
 test('legacy account metadata migrates to the canonical auth file for the same channel', () => {
   const f = fixture();
   try {

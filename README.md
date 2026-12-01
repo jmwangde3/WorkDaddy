@@ -203,7 +203,13 @@ CodeBuddy 支持范围为 **Electron 智能体窗口**，不包含 VS Code 编�
 
 ## 💖 赞助商
 
-> 想出现在这里？**首批广告位 99 元/月**，欢迎联系 [richdaddycashmany@163.com](mailto:richdaddycashmany@163.com)。
+> 想在这里展示你的品牌？[查看赞助与合作方式](https://workdaddy.dev/sponsor/)，或发邮件至 [contact@workdaddy.dev](mailto:contact@workdaddy.dev)。
+
+<a href="https://runapi.host/register?aff=FawE"><img src="docs/images/runapi-banner.jpg" alt="RunAPI 赞助横幅" width="100%"></a>
+
+RunAPI 是高效稳定的 API OpenRouter 平替平台，一个 API Key 即可访问 OpenAI、Claude、Gemini、DeepSeek、Grok 等 150+ 主流模型，低至 1 折，极其稳定，可以无缝兼容 Claude Code、OpenClaw 等工具。
+
+> **[RunAPI](https://runapi.host/register?aff=FawE) 为 WorkDaddy 用户提供专属福利：首次充值享受 9 折优惠**
 
 <table>
 <tr>
@@ -248,8 +254,6 @@ CodeBuddy 支持范围为 **Electron 智能体窗口**，不包含 VS Code 编�
 | CodeBuddy 国际版（Electron）    | CodeDaddy    | `codebuddy-intl` |
 
 - 请注意：CodeBuddy 不展示「增强」页；「主题」页仅提供悬浮机器人设置。
-
-
 
 ## 演示
 
@@ -460,7 +464,7 @@ WorkBuddy / CodeBuddy Electron 窗口右下角的机器人按钮 → 弹出面�
 | Tab     | 能做什么                                                                            |
 | ------- | ------------------------------------------------------------------------------- |
 | **账号**  | 查看账号数、积分、模型频率限制与预计解封时间、当日签到状态、连续活跃天数、成长任务进度及 Buddy 旅行状态；切换、删除或登录新账号，并加密导入导出账号备份 |
-| **主题**  | WorkBuddy：接管主题并选择六种外观（含跟随系统），管理壁纸、头像和背景；CodeBuddy：黑白悬浮机器人设置                          |
+| **主题**  | WorkBuddy：接管主题并选择六种外观（含跟随系统），管理壁纸、头像和背景；CodeBuddy：黑白悬浮机器人设置                     |
 | **会话**  | 按账号和时间筛选会话，批量复制或删除，并设置会话 / 工作空间在切换账号时自动复制                                       |
 | **模型**  | 管理当前模型和备选模型，支持备份、复制、编辑、启用、连通测试及批量删除                                             |
 | **增强**  | 配置权限免打扰、异常中断自动续接、会话分支、暂存提示词和快捷短语                                                |
@@ -522,6 +526,18 @@ WorkBuddy / CodeBuddy Electron 窗口右下角的机器人按钮 → 弹出面�
 - 本项目面向本机运行的 WorkBuddy / CodeBuddy 桌面端做界面与体验增强，**与两者官方无隶属关系**。
 - WorkBuddy、CodeBuddy 及其商标、官方资源归其权利人所有；本项目未获得其官方授权或认可。
 - 第三方主题、壁纸、背景图等素材仅作演示，商用前请自行确认权利。
+
+---
+
+## 贡献者
+
+感谢为本项目投入时间心力的贡献者们。
+
+<p align="center">
+  <a href="https://github.com/babygoton/WorkDaddy/graphs/contributors">
+    <img src="https://contrib.rocks/image?repo=babygoton/WorkDaddy" alt="WorkDaddy 代码贡献者头像">
+  </a>
+</p>
 
 ---
 

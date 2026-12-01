@@ -73,10 +73,12 @@ test('macOS package patches profile context into the launchd nohup fallback', ()
   assert.match(patch, /WBSWITCH_PROFILE="\$PROFILE"/);
 });
 
-test('macOS packages include every SVG loaded by the injected UI builder', () => {
+test('macOS packages include every image loaded by the injected UI builder', () => {
   const daemon = fs.readFileSync(path.join(repoRoot, 'scripts/daemon.js'), 'utf8');
   const builder = daemon.slice(daemon.indexOf('function buildInjectScript()'), daemon.indexOf('function buildInjectScript()') + 5000);
-  const assets = Array.from(builder.matchAll(/path\.join\(__dirname, 'assets', '([^']+\.svg)'\)/g), m => m[1]);
+  const assets = Array.from(builder.matchAll(/path\.join\(__dirname, 'assets', '([^']+\.(?:svg|webp))'\)/g), m => m[1]);
   assert.ok(assets.includes('workdaddy-app-icon-source.svg'));
+  assert.ok(assets.includes('daddy-ai-banner.webp'));
+  assert.ok(assets.includes('daddy-ai-logo.webp'));
   for (const asset of assets) assert.ok(buildSource.includes('scripts/assets/' + asset), 'missing packaged injection asset: ' + asset);
 });

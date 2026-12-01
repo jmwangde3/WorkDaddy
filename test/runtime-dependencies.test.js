@@ -35,7 +35,7 @@ test('macOS release stages every daemon startup dependency', () => {
   const manifest = buildSource.match(/for f in ([^;\n]+); do/);
   assert.ok(manifest, 'macOS build script must expose its staged script manifest');
   const stagedFiles = new Set(manifest[1].trim().split(/\s+/));
-  const startupEnd = daemonSource.indexOf('const PROFILE = getProfile();');
+  const startupEnd = daemonSource.indexOf('const PROFILE =');
   assert.ok(startupEnd > 0, 'daemon startup import boundary is missing');
 
   const pending = [{ file: 'daemon.js', source: daemonSource.slice(0, startupEnd) }];

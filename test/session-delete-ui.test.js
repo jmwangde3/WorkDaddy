@@ -17,8 +17,8 @@ function harness() {
     };
   }
   const ctx = vm.createContext({
-    sessionsPane: { querySelector: id => nodes[id] },
-    sessionsState: {}, root: {}, toast() {}, loadSessions() {},
+    root: { querySelector: id => nodes[id] },
+    sessionsState: {}, toast() {}, loadSessions() {},
     showSessModal(show) { ctx.open = show; if (!show) nodes['#wbs-sess-modal-ok'].onclick = null; },
     api(route, options) { return new Promise((resolve, reject) => requests.push({ route, options, resolve, reject })); },
   });
@@ -83,6 +83,34 @@ test('ordinary deletion sends selected scope and requires a fresh preview after 
   h.ok.onclick(); assert.equal(h.requests.length, 3);
   await preview(h, 2, 1);
   h.ok.onclick(); assert.equal(h.requests.length, 4);
+});
+
+test('a failed database backup requires a separate confirmation for the current range', async () => {
+  for (const continueDelete of [false, true]) {
+    const h = harness();
+    h.ctx.openDeleteModal(['selected-session'], true);
+    await preview(h);
+    h.ok.onclick(); h.ok.onclick();
+    h.requests[1].reject(Object.assign(Error('backup failed'), {
+      payload: { code: 'SESSION_DELETE_BACKUP_FAILED', backupFailureToken: 'backup-confirmation' },
+    }));
+    await flush();
+    assert.equal(h.requests.length, 2);
+    assert.match(h.nodes['#wbs-sess-modal-body'].textContent, /将删除 3 个会话.*备份失败/);
+    assert.equal(h.ok.textContent, '继续永久删除');
+    assert.equal(h.ok.disabled, false);
+    assert.equal(h.ok.classList.contains('is-loading'), false);
+    if (continueDelete) {
+      h.ok.onclick(); h.ok.onclick();
+      assert.equal(h.requests.length, 3);
+      assert.deepEqual(JSON.parse(h.requests[2].options.body), {
+        ids: ['selected-session'], scope: 'lineage', previewToken: 'range-token', backupFailureToken: 'backup-confirmation',
+      });
+    } else {
+      h.ctx.showSessModal(false);
+      assert.equal(h.requests.length, 2);
+    }
+  }
 });
 
 test('failed or stale previews cannot enable deletion in another dialog', async () => {

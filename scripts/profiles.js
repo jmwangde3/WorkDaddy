@@ -182,6 +182,20 @@ function getProfile(id = process.env.WBSWITCH_PROFILE || 'workbuddy-cn', options
   throw new Error(`未知客户端 profile: ${id}`);
 }
 
+function resolveWorkBuddySessionPaths(profile, platform = process.platform, resolveRoot = plat.resolveWindowsDataRoot) {
+  if (platform !== 'win32' || profile.kind !== 'workbuddy') return profile;
+  let root;
+  try { root = resolveRoot(profile.dataRoot); }
+  catch (_) { return profile; } // A profile can start before WorkBuddy creates this directory.
+  if (root === profile.dataRoot) return profile;
+  const winPath = path.win32;
+  const relative = winPath.relative(profile.dataRoot, profile.sessionDb);
+  if (!relative || relative === '..' || relative.startsWith('..\\') || winPath.isAbsolute(relative)) {
+    return { ...profile, dataRoot: root };
+  }
+  return { ...profile, dataRoot: root, sessionDb: winPath.join(root, relative), sessionDbRoot: root };
+}
+
 function listProfiles() { return Object.values(PROFILES).map((p) => ({ ...p, capabilities: { ...p.capabilities }, targetHints: [...p.targetHints] })); }
 
 function listInstalledModelSources(activeId) {
@@ -213,4 +227,4 @@ function profileDataDir(profile, configured) {
   return path.join(sharedDataDir(), 'profiles', profile.id);
 }
 
-module.exports = { isCodeBuddyBinary, PROFILES, PROFILE_IDS, isValidProfileId, isFullWindowsPath, applyWorkBuddyTarget, getProfile, listProfiles, listInstalledModelSources, profileDataDir, sharedDataDir };
+module.exports = { isCodeBuddyBinary, PROFILES, PROFILE_IDS, isValidProfileId, isFullWindowsPath, applyWorkBuddyTarget, getProfile, resolveWorkBuddySessionPaths, listProfiles, listInstalledModelSources, profileDataDir, sharedDataDir };

@@ -14,14 +14,16 @@ function harness() {
     localStorage: { getItem: () => null, setItem() {} },
     sessionsState: { list: [{ id: 'small', totalBytes: 10 * 1024 ** 2, title: 'small' }, { id: 'large', totalBytes: 100 * 1024 ** 2 + 1, title: '<unsafe>', is_playground: 1 }, { id: 'unknown', totalBytes: null }], selected: {}, wsExpanded: {}, totalBytes: 2 * 1024 ** 3, minBytes: 10 * 1024 ** 2 },
     sessionsPane: { querySelector: id => id === '#wbs-sess-export-progress' ? null : control(id), querySelectorAll: () => [] },
+    root: { querySelector: () => null },
     sessState: { themeTakeover: true }, syncSessionModule() {},
-    esc: value => String(value).replace(/</g, '&lt;'), escAttr: String,
     updateAutoCopyAllButton() {}, isTaskSessionRecordUI: s => !!s.is_playground,
-    fmtHumanTime: () => 'now', shortWs: String, SESS_WS_INIT: 5,
+    fmtHumanTime: () => 'now', SESS_WS_INIT: 5,
   });
   vm.runInContext([
+    ...source.split('\n').filter(line => /^  function esc(?:Attr)?\(/.test(line)),
     section('    function filteredSessions()', '    // 按空间分组渲染'),
     section('    function renderSessions()', '    function updateAutoCopyAllButton()'),
+    section('    function shortWs(', '    // 会话列表内事件委托'),
     section('    function bindSessEvents(', '    function updateSessCount()'),
     section('    function updateSessCount()', '    // 人性化时间'),
     section('    function wireSessionsPane()', '    function selectedSessIds()'),
@@ -76,6 +78,23 @@ test('expanded session groups can collapse back to the default row count', () =>
   assert.match(list.innerHTML, />展开<\/button>/);
   assert.doesNotMatch(list.innerHTML, /收起/);
   assert.equal((list.innerHTML.match(/class="wbs-sess-row"/g) || []).length, 2);
+});
+
+test('session groups prefer an escaped workspace name while keeping path-based controls and the directory fallback', () => {
+  const { ctx, control } = harness();
+  const renamed = 'C:\\WorkBuddy\\2026-11-30';
+  ctx.sessionsState.minBytes = 0;
+  ctx.sessionsState.list = [
+    { id: 'renamed', cwd: renamed, workspaceDisplayName: '工程 <A>', user_id: 'owner' },
+    { id: 'other', cwd: 'D:\\Projects\\2026-11-30', user_id: 'owner' },
+    { id: 'unset', cwd: '', user_id: 'owner' },
+  ];
+  ctx.renderSessions();
+  const html = control('#wbs-sess-list').innerHTML;
+  assert.match(html, /空间<\/span>工程 &lt;A&gt;<\/span>/);
+  assert.match(html, /空间<\/span>Projects\/2026-11-30<\/span>/);
+  assert.match(html, /空间<\/span>\(未指定空间\)<\/span>/);
+  assert.ok(html.includes('data-auto-kind="workspace" data-auto-key="' + renamed + '"'));
 });
 
 test('task session group expands all rows before showing collapse', () => {

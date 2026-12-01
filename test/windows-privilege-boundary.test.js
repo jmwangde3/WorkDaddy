@@ -187,7 +187,7 @@ test('Windows native entry point enforces standard privilege and exposes daemon 
   assert.match(daemonSource, /detectWindowsPrivilege/);
   assert.match(daemonSource, /privilege:\s*DAEMON_PRIVILEGE/);
   assert.match(daemonSource, /pid:\s*process\.pid/);
-  assert.match(watchdogSource, /net\.createServer\(\)/);
+  assert.match(watchdogSource, /net\.createServer\(socket => socket\.destroy\(\)\)/);
   assert.match(watchdogSource, /exclusive:\s*true/);
   assert.doesNotMatch(watchdogSource, /powershell|Get-CimInstance|Invoke-CimMethod|taskkill/i);
   assert.match(nativeSource, /expectedNode := filepath\.Join\(appDir, "scripts", "runtime", "node", "node\.exe"\)/);
@@ -258,9 +258,9 @@ test('PowerShell lifecycle scopes daemon discovery to a verified watchdog parent
 });
 
 test('watchdog uses an OS-managed profile lock and no process scanner', () => {
-  assert.match(watchdogSource, /'workbuddy-cn':47932,'workbuddy-ai':47933,'codebuddy-cn':47934,'codebuddy-intl':47935/);
-  assert.match(watchdogSource, /const lockServer = net\.createServer\(\)/);
-  assert.match(watchdogSource, /lockServer\.listen\(\{ host: '127\.0\.0\.1', port: LOCK_PORT, exclusive: true \}/);
+  assert.match(watchdogSource, /WorkDaddy-watchdog-\$\{PROFILE.id\}/);
+  assert.match(watchdogSource, /const lockServer = net\.createServer\(socket => socket\.destroy\(\)\)/);
+  assert.match(watchdogSource, /lockServer\.listen\(\{ path: LOCK_PIPE, exclusive: true \}/);
   assert.match(watchdogSource, /error\.code === 'EADDRINUSE'/);
   assert.doesNotMatch(watchdogSource, /spawnSync|powershell|Get-CimInstance|taskkill/i);
 });

@@ -57,6 +57,67 @@ test('queue adapter selection prefers prototype-capable modern adapter and retai
   assert.deepEqual(compat.findQueueAdapter(legacyDocument), { kind: 'legacy', adapter: legacyAdapter });
 });
 
+function startupAutoUpdateDocument(adapter) {
+  const root = visibleElement();
+  root.__reactFiber$test = { memoizedProps: { adapter }, return: null };
+  return { querySelector(selector) { return selector === '#root > div' ? root : null; } };
+}
+
+test('startup auto-update setting uses the official adapter without requiring queue support', async () => {
+  let userSetting;
+  const saved = [];
+  const adapter = Object.create({
+    async saveStartupForceAutoUpdate({ enabled }) {
+      saved.push(enabled);
+      userSetting = enabled;
+    },
+  });
+  adapter.daemonClient = {
+    async configGet(key) {
+      assert.equal(key, 'startupForceAutoUpdate');
+      return userSetting;
+    },
+  };
+  const settings = compat.findStartupAutoUpdateSettings(startupAutoUpdateDocument(adapter));
+  await settings.setDisabled(true);
+  assert.equal(await settings.isDisabled(), true);
+  await settings.setDisabled(false);
+  assert.equal(await settings.isDisabled(), false);
+  assert.deepEqual(saved, [false, true]);
+});
+
+test('unset startup auto-update setting follows the official default precedence', async () => {
+  let cachedDefault = false;
+  let product = { productFeatures: { StartupForceAutoUpdateDefault: true } };
+  const settings = compat.findStartupAutoUpdateSettings(startupAutoUpdateDocument({
+    async saveStartupForceAutoUpdate() {},
+    daemonClient: {
+      async configGet(key) {
+        return key === 'startupForceAutoUpdateSystemDefault' ? cachedDefault : undefined;
+      },
+      async getProductConfiguration() { return product; },
+    },
+  }));
+  assert.equal(await settings.isDisabled(), false);
+  product = { updates: { startupForceAutoUpdate: true } };
+  assert.equal(await settings.isDisabled(), true);
+  cachedDefault = undefined;
+  product.updates.startupForceAutoUpdate = false;
+  assert.equal(await settings.isDisabled(), true);
+  product = {};
+  assert.equal(await settings.isDisabled(), false);
+});
+
+test('startup auto-update settings report missing adapters and propagate write failures', async () => {
+  assert.equal(compat.findStartupAutoUpdateSettings(startupAutoUpdateDocument({})), null);
+  const settings = compat.findStartupAutoUpdateSettings(startupAutoUpdateDocument({
+    async saveStartupForceAutoUpdate() { throw new Error('unavailable'); },
+    daemonClient: { async configGet() { return true; } },
+  }));
+  await assert.rejects(settings.setDisabled(true), /unavailable/);
+  assert.equal(await settings.isDisabled(), false);
+});
+
 test('conversation activation exposes the official session lookup and jump event', async () => {
   const emitted = [];
   const modernAdapter = Object.create({
@@ -276,6 +337,30 @@ test('Windows encrypted-field lookup keeps WorkBuddy key providers available for
     'C:\\Users\\tester\\AppData\\Local\\Programs\\WorkBuddyAI\\WorkBuddyAI.exe',
   ]);
   assert.equal(candidates.includes('C:\\Users\\tester\\AppData\\Local\\Programs\\CodeBuddy CN\\CodeBuddy CN.exe'), false);
+});
+
+test('Windows key providers try installed numeric versions in order and keep the configured binary and legacy fallback', () => {
+  const root = 'C:\\Program Files\\WorkBuddy';
+  const versions = ['5.9.0', '5.12.1', '5.13.0', '5.12.10', 'unrelated', '5.15.0'];
+  const configured = 'D:\\Custom\\WorkBuddy.exe';
+  const options = {
+    localAppData: 'C:\\Local', programFiles: 'C:\\Program Files', profileId: 'workbuddy-cn',
+    fs: {
+      readdirSync(dir) {
+        assert.equal(dir, root + '\\versions');
+        return versions.map(name => ({ name, isDirectory: () => name !== '5.15.0' }));
+      },
+      lstatSync(file) {
+        return { isFile: () => !file.includes('5.13.0') };
+      },
+    },
+  };
+  const installed = [
+    ...['5.12.10', '5.12.1', '5.9.0'].map(version => root + '\\versions\\' + version + '\\WorkBuddy-app.exe'),
+    'C:\\Local\\Programs\\WorkBuddy\\WorkBuddy.exe', 'C:\\Local\\Programs\\WorkBuddyAI\\WorkBuddyAI.exe',
+  ];
+  assert.deepEqual(lib.wdCompatWindowsExeCandidates({ ...options, configured }), [configured, ...installed]);
+  assert.deepEqual(lib.wdCompatWindowsExeCandidates({ ...options, configured: root + '\\WorkBuddy.exe' }), installed);
 });
 
 test('account backup keeps both legacy plaintext and encrypted source bytes unchanged', () => {

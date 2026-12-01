@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
+const { sanitizeSessionCopyError } = require('../scripts/session-copy-error');
 const source = fs.readFileSync(require.resolve('../scripts/daemon.js'), 'utf8');
 
 function harness({ kind = 'workbuddy', owner = 'target', connected = true, reject = false, status = 'copied', openSessionId = '' } = {}) {
@@ -57,24 +58,29 @@ test('completed copy batches publish the new WorkBuddy list before reporting don
   assert.equal(h.active(), 'existing-session');
 });
 
-async function manualCopy({ kind = 'workbuddy', owner = 'target', connected = true, reject = false, status = 'copied' } = {}) {
-  const stored = new Set(), visible = new Set(), calls = [];
+function manualCopyHarness({ kind = 'workbuddy', owner = 'target', connected = true, reject = false, status = 'copied',
+  sourceIds = ['a', 'b'], requestedIds = ['a', 'b'], failures = {}, beforeCopy = async () => {} } = {}) {
+  const stored = new Set(), visible = new Set(), calls = [], attempted = [];
   const ctx = {
     syncSessionPins: async () => {}, captureSessionPins: async () => {},
     PROFILE: { kind }, cdp: { connected },
     currentAccount: () => ({ uid: owner }),
-    readBody: async () => ({ ids: ['a', 'b'], targetUid: 'target' }),
+    readBody: async () => ({ ids: requestedIds, targetUid: 'target' }),
     normalizeSessionIdBatch: ids => ids,
     accountSwitchInProgress: false, sessionCopyLocks: new Map(),
+    sanitizeSessionCopyError,
     sqlPlaceholders: () => '?,?',
-    sqliteQuery: async () => [{ id: 'a' }, { id: 'b' }],
+    sqliteQuery: async () => sourceIds.map(id => ({ id, title: '会话 ' + id })),
     copySessionRecord: async row => {
+      attempted.push(row.id);
+      await beforeCopy(row);
+      if (failures[row.id]) throw failures[row.id];
       if (status === 'copied') stored.add(row.id);
       return { status };
     },
     cdpSend: async (method, params) => {
       calls.push(method);
-      assert.equal(stored.size, 2, 'manual refresh must follow the whole batch');
+      assert.equal(stored.size, sourceIds.filter(id => !failures[id]).length, 'manual refresh must follow the whole batch');
       if (reject) throw Error('renderer disconnected');
       const value = await vm.runInNewContext(params.expression, {
         window: { wb: { conversations: {
@@ -92,9 +98,14 @@ async function manualCopy({ kind = 'workbuddy', owner = 'target', connected = tr
   const routeStart = source.indexOf("if (req.method === 'POST' && p === '/api/sessions/copy')");
   const routeEnd = source.indexOf('  // 迁移会话：', routeStart);
   vm.runInNewContext("function serve(req, res) { const p = '/api/sessions/copy';\n" + source.slice(routeStart, routeEnd) + '\n}', ctx);
-  const response = await ctx.serve({ method: 'POST' }, {});
-  assert.equal(ctx.sessionCopyLocks.size, 0);
-  return { response, stored, visible, calls };
+  return { run: () => ctx.serve({ method: 'POST' }, {}), locks: ctx.sessionCopyLocks, attempted, stored, visible, calls };
+}
+
+async function manualCopy(options) {
+  const h = manualCopyHarness(options);
+  const response = await h.run();
+  assert.equal(h.locks.size, 0);
+  return { ...h, response };
 }
 
 test('manual copies publish the whole batch in the current WorkBuddy list before returning success', async () => {
@@ -119,6 +130,45 @@ test('manual copies remain successful if the renderer disconnects after the data
   assert.equal(h.response.body.copied, 2);
   assert.equal(h.stored.size, 2);
   assert.equal(h.calls.length, 1);
+});
+
+test('manual copy continues after a corrupt session and reports missing selections in order', async () => {
+  const options = { requestedIds: ['a', 'missing', 'b'], failures: { a: Error('会话消息文件未写完或已损坏，未同步') } };
+  const h = await manualCopy(options);
+  assert.equal(h.response.code, 200);
+  assert.equal(h.response.body.copied, 1);
+  assert.equal(h.response.body.failed, 2);
+  assert.deepEqual(h.attempted, ['a', 'b']);
+  assert.deepEqual([...h.visible], ['b']);
+  assert.deepEqual(Array.from(h.response.body.details, item => [item.id, item.status, item.error]), [
+    ['a', 'failed', options.failures.a.message], ['missing', 'failed', '源会话不存在'], ['b', 'copied', undefined],
+  ]);
+});
+
+test('all failed manual copies return a safe explanation and retain their item details', async () => {
+  const error = Error('SQLITE_BUSY: /private/credential-path');
+  const h = await manualCopy({ failures: { a: error, b: error } });
+  assert.equal(h.response.code, 500);
+  assert.equal(h.response.body.ok, false);
+  assert.equal(h.response.body.failed, 2);
+  assert.match(h.response.body.error, /占用/);
+  assert.doesNotMatch(JSON.stringify(h.response.body), /credential-path/);
+  assert.equal(h.response.body.details.length, 2);
+});
+
+test('a concurrent manual submission is rejected and can be retried after completion', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const h = manualCopyHarness({ beforeCopy: () => gate });
+  const first = h.run();
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    const duplicate = await Promise.race([h.run(), new Promise(resolve => setImmediate(() => resolve({ code: 0 })))]);
+    assert.equal(duplicate.code, 409);
+  } finally { release(); }
+  assert.equal((await first).code, 200);
+  assert.equal(h.locks.size, 0);
+  assert.equal((await h.run()).code, 200);
 });
 
 for (const options of [{ kind: 'codebuddy' }, { owner: 'other-account' }, { connected: false }, { status: 'skipped' }]) {

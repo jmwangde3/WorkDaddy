@@ -289,6 +289,25 @@ test('async successful update removes its rollback backup', async t => {
   assert.deepEqual(fs.readdirSync(backupRoot), []);
 });
 
+test('a temporarily locked backup file leaves no partial rollback directory before retry', async t => {
+  const f = fixture(t);
+  f.write('a', [...base, message('user', 'continued')]);
+  f.write('b', base);
+  const backupRoot = path.join(f.root, 'backups');
+  const source = await readSnapshotAsync(f.root, 'a', ['a', 'b']);
+  const target = await readSnapshotAsync(f.root, 'b', ['a', 'b']);
+  const copyFile = fs.promises.copyFile;
+  const mock = t.mock.method(fs.promises, 'copyFile', async (from, to, flags) => {
+    if (to.startsWith(backupRoot)) throw Object.assign(new Error('temporary file lock'), { code: 'EBUSY' });
+    return copyFile(from, to, flags);
+  });
+  await assert.rejects(applySnapshotAsync(source, target, { backupRoot }), { code: 'EBUSY' });
+  assert.deepEqual(fs.readdirSync(backupRoot), []);
+  mock.mock.restore();
+  await applySnapshotAsync(source, target, { backupRoot });
+  assert.match(fs.readFileSync(f.file('b'), 'utf8'), /continued/);
+});
+
 test('async rollback backup contains only target files changed by the sync', async t => {
   const f = fixture(t);
   f.write('a', base); f.write('b', [...base, message('user', 'next')]);

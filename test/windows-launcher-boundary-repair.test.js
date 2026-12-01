@@ -131,7 +131,7 @@ test('launcher enumerates exact lifecycle entries and never kills process trees'
     assert.match(source, /windows-process-boundary\.ps1/);
     assert.match(source, /-ExecutionPolicy['"],\s*['"]Bypass/);
   }
-  assert.match(watchdogSource, /net\.createServer\(\)/);
+  assert.match(watchdogSource, /net\.createServer\(socket => socket\.destroy\(\)\)/);
   assert.match(watchdogSource, /exclusive:\s*true/);
   assert.doesNotMatch(watchdogSource, /Get-CimInstance|PowerShell|taskkill/i);
 });
@@ -299,7 +299,7 @@ test('PowerShell reconciles only a proven stale watchdog PID file', () => {
 test('legacy launcher recovers stale PID files while the new watchdog uses an OS lock', () => {
   assert.match(launcherSource, /watchdog\.kind === 'stale'[\s\S]*removeWatchdogPidIf\(watchdog\.pid\)/);
   assert.match(launcherSource, /已清理确认不存在的旧 watchdog\.pid/);
-  assert.match(watchdogSource, /LOCK_PORT/);
+  assert.match(watchdogSource, /path: LOCK_PIPE/);
   assert.match(watchdogSource, /EADDRINUSE/);
   assert.match(watchdogSource, /writePidFile\(\)/);
 });

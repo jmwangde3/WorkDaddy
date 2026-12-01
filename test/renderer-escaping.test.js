@@ -61,8 +61,8 @@ test('session and account selectors escape every text and attribute sink', () =>
   assert.equal((sessions.match(/escAttr\(s\.id\)/g) || []).length, 3);
   assert.equal((sessions.match(/esc\(title\)/g) || []).length, 2);
   assert.equal((sessions.match(/esc\(fmtHumanTime\(/g) || []).length, 2);
-  assert.match(sessions, /title="' \+ escAttr\(group\.cwd\)/);
-  assert.match(sessions, /esc\(shortWs\(group\.cwd\)\)/);
+  assert.match(sessions, /title="' \+ escAttr\(workspaceTooltip\)/);
+  assert.match(sessions, /esc\(workspaceLabel\)/);
   assert.doesNotMatch(sessions, /data-(?:auto-key|auto-uid|id)="' \+ (?:key|uid|s\.id)/);
 });
 
@@ -119,7 +119,7 @@ test('account masking preference persists per WorkDaddy profile', () => {
 test('dynamic errors are escaped and check-in messages never enter badge HTML', () => {
   assert.doesNotMatch(sourceBetween('function checkinHtml', 'function el(tag'), /c\.message|esc\(msg\)/);
   assert.match(source, /会话加载失败: ' \+ esc\(e\.message \|\| e\)/);
-  assert.match(source, /模型加载失败：' \+ esc\(e\.message \|\| e\)/);
+  assert.match(source, /模型加载失败：' \+ esc\(modelsState\.loadError\)/);
   assert.match(source, /无法连接本地服务: ' \+ esc\(e\.message \|\| e\)/);
   assert.doesNotMatch(source, /innerHTML\s*=\s*'[^\n]*'\s*\+\s*\(e\.message \|\| e\)/);
 });
