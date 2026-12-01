@@ -7,7 +7,7 @@ const source = fs.readFileSync(require('node:path').join(__dirname, '../scripts/
 const section = (start, end) => source.includes(start) ? source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start))) : '';
 function harness() {
   const controls = {};
-  const control = id => controls[id] ||= { innerHTML: '', textContent: '', style: {}, disabled: false, addEventListener(type, callback) { this[type] = callback; }, querySelectorAll: () => [] };
+  const control = id => controls[id] ||= { innerHTML: '', textContent: '', style: {}, disabled: false, classList: { toggle() {}, add() {}, remove() {}, contains: () => false }, setAttribute() {}, getAttribute: () => null, addEventListener(type, callback) { this[type] = callback; }, querySelectorAll: () => [] };
   const ctx = vm.createContext({
     CAPS: {},
     PROFILE_ID: 'workbuddy-cn',

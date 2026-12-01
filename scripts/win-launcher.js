@@ -22,9 +22,11 @@ const http = require('http');
 const { spawn, spawnSync } = require('child_process');
 const {
   assertAuthenticatedDaemonCapability,
+  assertCompleteProcessEnumeration,
   assertDaemonServiceIdentity,
   assertDaemonTerminationIdentity,
   assertSameProcessIdentity,
+  carryProcessEnumeration,
   detectWindowsPrivilege,
   detectNativeWindowsPrivilege,
   assertVerifiedNodeProcess,
@@ -32,6 +34,7 @@ const {
   filterVerifiedNodeProcesses,
   filterVerifiedWindowsProcesses,
   parseCimProcessResult,
+  readProcessEnumeration,
   resolveWindowsExecutable,
   sameWindowsPath,
   selectRunningProfileBinary,
@@ -369,7 +372,11 @@ async function isWorkBuddyCdpAt(port, binary = null) {
   } catch (_) {
     return false;
   }
-  if (Array.isArray(list) && list.some((target) => isTargetForProfile(target, PROFILE))) return true;
+  // 归属判定必须与 daemon 用同一套证据：只看 URL/标题会漏掉「安装目录可证明、
+  // 但没有强信号」的通用 Windows 安装路径，诊断就会一直显示 profileTarget=false，
+  // 而 daemon 实际上能连上 —— 两边判据不一致等于没有诊断。
+  const evidence = binary ? { installRoot: path.win32.dirname(binary) } : {};
+  if (Array.isArray(list) && list.some((target) => isTargetForProfile(target, PROFILE, evidence))) return true;
   // 某些版本隐藏页面强信号；只有同安装目录进程的精确参数带着该端口时才允许兜底。
   // CIM 查询错误由共享边界直接抛出，不能伪装成“没有目标进程”。
   return Boolean(binary && workBuddyProcesses(binary).some((p) => processCdpPort(p) === Number(port)));
@@ -441,12 +448,16 @@ function getWorkBuddyProcesses() {
   const result = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command], {
     encoding: 'utf8', timeout: 10000, windowsHide: true,
   });
-  return parseCimProcessResult(result, {
+  const rows = parseCimProcessResult(result, {
     requireCommandLine: true,
     requireCurrentOwner: true,
     requireNativeArguments: true,
     allowTransientNotFound: true,
-  }).filter(row => PROFILE.kind !== 'codebuddy' || isCodeBuddyBinary(row.ExecutablePath,PROFILE.id));
+  });
+  const filtered = rows.filter(row => PROFILE.kind !== 'codebuddy' || isCodeBuddyBinary(row.ExecutablePath,PROFILE.id));
+  // filter 会产出新数组，把「枚举是否完整」的元信息一起带过去：
+  // 调用方据此决定能不能拿这份结果去做结束进程之类的危险决策。
+  return carryProcessEnumeration(rows, filtered);
 }
 
 // 仅保留为本地端口诊断；daemon 启动成功必须走 exactDaemonStatus 完整身份校验。
@@ -461,15 +472,35 @@ function isPrewarmProcess(process) {
 function workBuddyProcesses(binary = null) {
   // WorkBuddy AI keeps a headless prewarm helper alive between windows. It is
   // not the user-facing app and must not block a cold launch or be terminated.
-  const processes = getWorkBuddyProcesses().filter((process) => !isPrewarmProcess(process));
+  const rows = getWorkBuddyProcesses();
+  // 筛掉 prewarm 只是缩小集合，不改变「枚举有没有读全」这个事实，
+  // 所以两层 filter 都要把元信息接回来。
+  const processes = carryProcessEnumeration(rows, rows.filter((process) => !isPrewarmProcess(process)));
   if (!binary) return processes;
-  const verified = filterVerifiedWindowsProcesses(
+  const verified = carryProcessEnumeration(processes, filterVerifiedWindowsProcesses(
     binary, processes, fs.realpathSync.native, PROFILE.customTarget ? PROFILE_BINARY_NAMES : null
-  );
+  ));
   if (processes.length !== verified.length) {
     throw new Error('存在当前 profile 进程，但没有进程属于已验证安装目录，请先手动退出后重试');
   }
   return verified;
+}
+
+// 危险操作（结束进程、退出、重启、启动新实例）专用：枚举不完整时直接中止。
+// 只读诊断仍走 workBuddyProcesses()，它允许返回「已知的那部分」。
+function workBuddyProcessesForAction(binary, action) {
+  return assertCompleteProcessEnumeration(workBuddyProcesses(binary), action);
+}
+
+// 「客户端是不是已经不在了」这种判断不能由半份清单得出：
+// 枚举不完整、或者查询本身失败，一律按「无法确认已停止」处理。
+function clientProcessesStopped() {
+  try {
+    const rows = getWorkBuddyProcesses();
+    return readProcessEnumeration(rows).complete && rows.length === 0;
+  } catch (_) {
+    return false;
+  }
 }
 
 // 只读诊断：tasklist 结果仅写入失败快照，绝不进入任何 taskkill 参数或退出判定。
@@ -619,7 +650,9 @@ function findWorkBuddy() {
   };
   const runningBin = selectRunningProfileBinary(
     [...PROFILE_BINARY_NAMES],
-    getWorkBuddyProcesses().filter((process) => !isPrewarmProcess(process))
+    getWorkBuddyProcesses().filter((process) => !isPrewarmProcess(process)),
+    fs.realpathSync.native,
+    (bin) => PROFILE.kind !== 'codebuddy' || isCodeBuddyBinary(bin, PROFILE.id)
   );
   const envBin = tryFile(process.env.WBSWITCH_WORKBUDDY_BIN);
   if (process.env.WBSWITCH_WORKBUDDY_BIN && !envBin) {
@@ -710,10 +743,6 @@ function findWorkBuddy() {
 // ---------- 1. 确保 daemon 运行 ----------
 const WATCHDOG_PID_FILE = path.join(DATA_DIR, 'watchdog.pid');
 const WATCHDOG_SCRIPT = path.join(SCRIPTS_DIR, 'watchdog.js');
-const WATCHDOG_HANDOFF_PENDING = 2; // Shared with watchdog.js.
-const LEGACY_WATCHDOG_LOCK_PORT = ({
-  'workbuddy-cn': 47932, 'workbuddy-ai': 47933, 'codebuddy-cn': 47934, 'codebuddy-intl': 47935,
-})[PROFILE.id];
 const DAEMON_SCRIPT = path.join(SCRIPTS_DIR, 'daemon.js');
 
 function listenerPids(port) {
@@ -1054,6 +1083,8 @@ async function ensureDaemon(nodeBin) {
 }
 
 // ---------- 2/3. WorkBuddy CDP 处理 ----------
+// 只读查询：允许在枚举不完整时返回「已知的那部分」，不要拿它做退出/结束判断。
+// 危险路径用 workBuddyProcessesForAction()。
 function workBuddyRunning(binary = null) {
   return workBuddyProcesses(binary).length > 0;
 }
@@ -1078,10 +1109,11 @@ function runTaskkill(args) {
 async function waitForWorkBuddyExit(timeoutMs, binary = null) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (!workBuddyRunning(binary)) return true;
+    // 用严格版本：枚举不完整时抛错，而不是把「没读到」当成「已退出」。
+    if (!workBuddyProcessesForAction(binary, '确认 WorkBuddy 是否已退出').length) return true;
     await sleep(200);
   }
-  return !workBuddyRunning(binary);
+  return !workBuddyProcessesForAction(binary, '确认 WorkBuddy 是否已退出').length;
 }
 
 function exitSnapshot(binary = null) {
@@ -1104,21 +1136,41 @@ async function killForExit(args, stage, verifyGone) {
       log(`[exit] ${stage} taskkill 非零但目标 PID 已消失，按竞态成功处理`);
       return result;
     }
-    throw result.error || new Error(`${stage} taskkill 失败 (code=${result.code})`);
+    // Electron child processes die together with their host, and CIM/WMI
+    // enumeration can lag a few hundred ms behind taskkill. A single PID
+    // returning ERRORLEVEL 1 ("process not found") used to throw here and
+    // abort the whole relaunch while WorkBuddy was still running without CDP.
+    // The authoritative check is waitForWorkBuddyExit() plus the force rounds
+    // in quitWorkBuddy(); those still fail closed if anything really survived.
+    // So a non-zero exit code from taskkill itself is logged and skipped, not
+    // fatal. Spawn-level errors (taskkill missing / access denied) still throw.
+    if (!result.error) {
+      await sleep(350);
+      if (verifyGone && await verifyGone()) {
+        log(`[exit] ${stage} taskkill 非零，延迟复验后目标 PID 已消失，按竞态成功处理`);
+        return result;
+      }
+      log(`[exit] ${stage} taskkill code=${result.code} 非零且 PID 仍可见，跳过该 PID 交由退出确认统一判定`);
+      return result;
+    }
+    throw result.error;
   }
   return result;
 }
 
 async function killVerifiedWorkBuddyProcess(binary, process, force, stage) {
   const pid = Number(process.ProcessId);
-  const current = workBuddyProcesses(binary).find((item) => Number(item.ProcessId) === pid);
+  const current = workBuddyProcessesForAction(binary, `结束进程 PID ${pid} 前的身份复核`)
+    .find((item) => Number(item.ProcessId) === pid);
   if (!current) return false;
   assertSameProcessIdentity(process, current);
   await killForExit(
     [...(force ? ['/F'] : []), '/PID', String(pid)],
     stage,
     async () => {
-      const after = workBuddyProcesses(binary).find((item) => Number(item.ProcessId) === pid);
+      // 找不到 = 目标已消失；但这只有在清单完整时才成立。
+      const after = workBuddyProcessesForAction(binary, `确认进程 PID ${pid} 是否已退出`)
+        .find((item) => Number(item.ProcessId) === pid);
       if (!after) return true;
       assertSameProcessIdentity(process, after);
       return false;
@@ -1128,12 +1180,10 @@ async function killVerifiedWorkBuddyProcess(binary, process, force, stage) {
 }
 
 async function quitWorkBuddy(binary) {
-  const initial = workBuddyProcesses(binary);
-  if (!initial.length && !workBuddyRunning(binary)) return true;
-
-  if (!initial.length) {
-    throw new Error(`${PROFILE.name} 正在运行，但无法验证其绝对可执行路径；为避免误杀，已停止重启`);
-  }
+  const initial = workBuddyProcessesForAction(binary, '退出 WorkBuddy');
+  // 严格版本已经保证：要么枚举不完整（上面就抛了），要么这份清单就是全部。
+  // 所以「空」等于「确实没有进程在跑」，不需要再查第二遍。
+  if (!initial.length) return true;
 
   log(`[exit] 开始确认退出 profile=${PROFILE.id} snapshot=${JSON.stringify(exitSnapshot(binary))}`);
   // 按实际 PID 精确结束安装目录中的进程树：每个成员都先经 CIM 路径验证，
@@ -1148,7 +1198,7 @@ async function quitWorkBuddy(binary) {
 
   // 单实例宿主可能在第一次 taskkill 后重新生成辅助进程；刷新并重新验证 PID 后强杀两轮。
   for (let round = 1; round <= 2; round++) {
-    const current = workBuddyProcesses(binary);
+    const current = workBuddyProcessesForAction(binary, `强制结束第 ${round} 轮前的进程清单`);
     log(`[exit] 强制结束第 ${round} 轮 snapshot=${JSON.stringify(exitSnapshot(binary))}`);
     for (const process of current) {
       await killVerifiedWorkBuddyProcess(binary, process, true, `强制结束第${round}轮`);
@@ -1194,7 +1244,7 @@ function launchWorkBuddy(wb) {
 
 async function waitForWorkBuddyCdp(binary) {
   await runPendingClientTempCleanup(DATA_DIR, PROFILE, {
-    isStopped: () => getWorkBuddyProcesses().length === 0,
+    isStopped: () => clientProcessesStopped(),
   });
   const deadline = Date.now() + CDP_STARTUP_TIMEOUT_MS;
   let retryWithoutCdpArg = false;
@@ -1533,6 +1583,12 @@ async function nativeDaemonDiagnostics() {
 }
 
 async function nativeCdpDiagnostics() {
+  // 与 daemon / isWorkBuddyCdpAt 共用同一份路径证据，避免「实际能连、诊断说不是」。
+  let evidence = {};
+  try {
+    const binary = wbBinaryCache || findWorkBuddy();
+    if (binary) evidence = { installRoot: path.win32.dirname(binary) };
+  } catch (_) { evidence = {}; }
   const ports = await Promise.all(cdpPortCandidates().map(async (port) => {
     const [version, targets] = await Promise.all([httpGet(port, '/json/version'), httpGet(port, '/json/list')]);
     let targetCount = null;
@@ -1542,7 +1598,7 @@ async function nativeCdpDiagnostics() {
         const rows = JSON.parse(targets.body || '[]');
         if (Array.isArray(rows)) {
           targetCount = rows.length;
-          profileTarget = rows.some((target) => isTargetForProfile(target, PROFILE));
+          profileTarget = rows.some((target) => isTargetForProfile(target, PROFILE, evidence));
         }
       } catch (_) {}
     }
@@ -1574,7 +1630,7 @@ function nativeDaemonStatusMatches(status) {
 // 避免第一次等待失败后重复清理并制造第二个启动竞态。等待期间通过 detached
 // NotifyIcon 报告进度，通知本身不能阻塞这条启动链。
 const NATIVE_DAEMON_PROGRESS_INTERVALS_MS = [15 * 1000, 30 * 1000, 45 * 1000];
-async function waitForNativeDaemon(attempts = 240, onProgress = null, stopWaiting = null) {
+async function waitForNativeDaemon(attempts = 240, onProgress = null) {
   const startedAt = Date.now();
   const deadline = startedAt + attempts * 250;
   let nextProgressIndex = 0;
@@ -1589,7 +1645,6 @@ async function waitForNativeDaemon(attempts = 240, onProgress = null, stopWaitin
     }
     const status = await readStatus();
     if (nativeDaemonStatusMatches(status)) return status;
-    if (stopWaiting && stopWaiting()) return null;
   }
   return null;
 }
@@ -1607,17 +1662,6 @@ function stopNativeLifecycle() {
 async function ensureDaemonNative(nodeBin) {
   fs.mkdirSync(path.join(DATA_DIR, 'accounts'), { recursive: true });
   let status = await readStatus();
-  if (!status && readWatchdogPid() === null && await portOpen(LEGACY_WATCHDOG_LOCK_PORT)) {
-    // A legacy watchdog with a missing PID cannot see the new named pipe.
-    // Inspect the old TCP listener only for the transition; an unrelated
-    // listener is never a lock and never authorizes process termination.
-    const previousNode = findNode() || nodeBin;
-    const previous = uniqueNodeProcess(previousNode, WATCHDOG_SCRIPT);
-    if (previous && listenerPids(LEGACY_WATCHDOG_LOCK_PORT).includes(previous.ProcessId)) {
-      status = await readStatus();
-      if (!status) throw new Error('检测到旧 watchdog 仍在运行，但无法核实 daemon 状态，请先从原目录停止 WorkDaddy 后台服务后重试');
-    }
-  }
   if (status && nativeDaemonStatusMatches(status)) {
     log('daemon profile、版本、构建和实际权限均已验证，跳过启动 privilege=' + WINDOWS_PRIVILEGE);
     return true;
@@ -1644,41 +1688,27 @@ async function ensureDaemonNative(nodeBin) {
       attempt.signal = signal ? String(signal).slice(0, 32) : null;
     });
     child.unref();
-    return attempt;
   };
-  const waitWithProgress = attempt => waitForNativeDaemon(240, (elapsedMs) => {
+  const waitWithProgress = () => waitForNativeDaemon(240, (elapsedMs) => {
     const seconds = Math.max(1, Math.round(elapsedMs / 1000));
     showWindowsNotification(WBS_BRAND, `后台服务仍在启动（已等待约 ${seconds} 秒），请勿重复点击。`);
-  }, () => attempt.exitCode === WATCHDOG_HANDOFF_PENDING);
+  });
   showWindowsNotification(WBS_BRAND, '正在启动 WorkDaddy 后台服务，请稍候……');
-  const firstAttempt = startWatchdog();
-  status = await waitWithProgress(firstAttempt);
+  startWatchdog();
+  status = await waitWithProgress();
   if (status) return true;
 
-  if (firstAttempt.exitCode === WATCHDOG_HANDOFF_PENDING) {
-    // A live PID is a veto, not an identity. If the old service becomes
-    // reachable, require both the exact watchdog and the daemon identity.
-    status = await readStatus();
-    if (nativeDaemonStatusMatches(status)) return true;
-    const pid = readWatchdogPid();
-    const previousNode = status && pid !== null ? findNode() || nodeBin : null;
-    const previous = previousNode && uniqueNodeProcess(previousNode, WATCHDOG_SCRIPT);
-    if (previous && previous.ProcessId === pid) {
-      authorizeDaemonTermination(previousNode, status);
-      await stopDaemonByPort(previousNode);
-    } else log('旧 watchdog.pid 暂无法核实，保留记录并重试一次');
-  } else {
-    log('首次等待 daemon 超时，原生 helper 清理精确 lifecycle 后重试');
-    await stopVerifiedLegacyManagedLifecycle(nodeBin);
-    stopNativeLifecycle();
-  }
+  // A previous watchdog may own the OS lock while its daemon is unhealthy.
+  // Stop only the PID whose executable path is the bundled node, then retry once.
+  log('首次等待 daemon 超时，原生 helper 清理精确 lifecycle 后重试');
+  await stopVerifiedLegacyManagedLifecycle(nodeBin);
+  stopNativeLifecycle();
   await sleep(800);
   showWindowsNotification(WBS_BRAND, '正在重新启动 WorkDaddy 后台服务，请稍候……');
-  const retryAttempt = startWatchdog();
-  status = await waitWithProgress(retryAttempt);
+  startWatchdog();
+  status = await waitWithProgress();
   if (status) return true;
-  const handoffPending = retryAttempt.exitCode === WATCHDOG_HANDOFF_PENDING;
-  const error = new Error(handoffPending ? '无法核实旧 watchdog 所属安装，请先从原目录停止 WorkDaddy 后台服务后重试' : '等待 WorkDaddy 后台服务启动超时');
+  const error = new Error('等待 WorkDaddy 后台服务启动超时');
   error.sentryStage = 'windows-native-launcher-daemon-timeout';
   error.sentryExtra = { daemon: await nativeDaemonDiagnostics() };
   throw error;
@@ -1688,7 +1718,7 @@ async function waitForWorkBuddyCdpNative(binary) {
   await runPendingClientTempCleanup(DATA_DIR, PROFILE, {
     // Cleanup is optional: if CIM cannot verify even a headless/prewarm process,
     // defer it rather than relying only on the native installation-path filter.
-    isStopped: () => !nativeWorkBuddyRunning() && getWorkBuddyProcesses().length === 0,
+    isStopped: () => !nativeWorkBuddyRunning() && clientProcessesStopped(),
   });
   let restartedAfterHandoff = false;
   let retriedAfterUpdate = false;

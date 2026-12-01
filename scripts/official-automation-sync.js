@@ -368,17 +368,6 @@ function createOfficialAutomationSync(options = {}) {
       if (!previous) return false;
       return previous === hashOf.get(key) || previous === legacyOf.get(key);
     };
-    const queriedOwners = new Set(owners);
-    // A missing row is a deletion only if a completed sync observed it and
-    // this query included its owner. Legacy or reserved edges alone are not proof.
-    for (const node of graph.keys()) {
-      if (retired[node]) continue;
-      const row = byNode.get(node);
-      const owner = node.slice(0, node.indexOf(':'));
-      const deleted = row ? row.deleted_at != null : snapshots[node] && queriedOwners.has(owner);
-      if (!deleted) continue;
-      for (const member of componentNodes(graph, node)) retired[member] = true;
-    }
 
     const visited = new Set();
     const groups = [];
