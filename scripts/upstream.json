@@ -39,7 +39,7 @@
     "baseIsUpstreamAncestor": true,
     "baseVerified": true,
     "baseVerifyCommand": "git merge-base --is-ancestor fb9f8db HEAD && git merge-base --is-ancestor fb9f8db upstream/main",
-    "mergedUpstreamCommit": "9b9bad5f4d8cbba36486bca455db6910a1c7b948",
+    "mergedUpstreamCommit": "e28d3c5d5f1afac1128109964c013fbef2a0defc",
     "supersededClaim": {
       "text": "schema 3 曾记录 baseCommit=041e3dc、baseIsUpstreamAncestor=false，理由是本仓库首个提交是整棵工作树导入。",
       "whyWrong": "实测 merge-base(HEAD, upstream/main) = fb9f8db（1.2.20）。首个提交 041e3dc 之后确实没有上游祖先，但 041e3dc 之上的历史里带着 fb9f8db；把它当成「无祖先」是用错了判断对象。",
@@ -65,7 +65,7 @@
     ],
     "upstreamFileHashes": {
       "daemon.js": {
-        "sha256": "07eb156c47a2ba4edd222c4bc2b958504d145589947f2bf7652d000215373eea",
+        "sha256": "0657d213749411888889a8422d4577d88f48e6278cbda81d6f308ba53c424307",
         "size": 719017,
         "generation": "1.2.20"
       },
@@ -95,7 +95,7 @@
     "upstreamFileHashesByVersion": {
       "1.2.20": {
         "daemon.js": {
-          "sha256": "07eb156c47a2ba4edd222c4bc2b958504d145589947f2bf7652d000215373eea",
+          "sha256": "0657d213749411888889a8422d4577d88f48e6278cbda81d6f308ba53c424307",
           "size": 719017
         },
         "inject.js": {
@@ -117,7 +117,7 @@
       },
       "1.2.22": {
         "daemon.js": {
-          "sha256": "c503febe78ca7d414e8210f06ddb440b4ee0f18a912bc34e3f944d4619d387d0",
+          "sha256": "0657d213749411888889a8422d4577d88f48e6278cbda81d6f308ba53c424307",
           "size": 749088
         },
         "inject.js": {
@@ -141,16 +141,16 @@
     "upstreamFileHashesByVersionNote": "部署闸门把任一已知上游代际都判为 pristine-upstream：装 1.2.20 或 1.2.22 原版都说明「没打过我们的补丁」，覆盖都会丢上游修复，都该中止。只按最新代际判会漏掉旧安装。",
     "localFileHashes": {
       "daemon.js": {
-        "sha256": "d265c188e540c05fef90359f4b79cc169d82325c18d537be746afff7c52b790e",
-        "size": 785171
+        "sha256": "0657d213749411888889a8422d4577d88f48e6278cbda81d6f308ba53c424307",
+        "size": 799114
       },
       "inject.js": {
-        "sha256": "d1a0b997e4f9d0c95b26c30236039d6fc66075196825c49d57f335fbfd4d22de",
-        "size": 1386745
+        "sha256": "0e628340d15fc0fbcbde47f27d06f60e0d3f87ab5cdf6031e8d55eeb8757b260",
+        "size": 1476472
       },
       "lib.js": {
-        "sha256": "05c065772a9f713687ee409105870512d16645548ed9d218eeda7b1ce9a782cb",
-        "size": 97740
+        "sha256": "3b2aca9f15f144f5826d7892f954c7e06a8fe924c57278c58c671152c431454a",
+        "size": 102362
       },
       "win-launcher.js": {
         "sha256": "8da48cc54bc3234cfbbf7ba9e02d9a6ebdd35aa8c413b7a0dd765acb8763e462",

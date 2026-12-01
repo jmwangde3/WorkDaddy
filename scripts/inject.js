@@ -8064,7 +8064,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         }).then(function (response) {
           if (!response || response.autoCopyAll !== enabled) throw new Error('daemon 未确认设置');
           try { localStorage.setItem(WBS_INITIAL_AUTO_COPY_ALL_KEY, '1'); } catch (_) {}
-          if (typeof sessionsState !== 'undefined' && sessionsState) sessionsState.rehomeEnabled = enabled;
+          if (typeof sessionsState !== 'undefined' && sessionsState) {
+            sessionsState.rehomeEnabled = enabled;
+            sessionsState.autoCopyAll = enabled;
+          }
           if (sessionsPane && sessionsPane.dataset.built) {
             updateRehomeButton();
             updateSessCount();
@@ -10428,7 +10431,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     }
 
     // ===== 会话 pane（构建：账号/时间筛选 + 按空间分组[默认2条/展开全部] + 刷新 + 批量操作[迁移/删除]）=====
-    var sessionsState = { uid: undefined, currentUid: '', range: 'all', minBytes: 0, totalBytes: null, list: [], selected: {}, wsExpanded: {}, accounts: [], batchMode: false, manualCopyPending: false, autoCopy: null, autoCopyAll: false, rehomeEnabled: false, rehomeBusy: false, autoSyncAutomations: false, autoSyncAutomationsBusy: false, autoCopyJob: null, autoCopyPollTimer: null };
+    var sessionsState = { uid: undefined, currentUid: '', range: 'all', minBytes: 0, totalBytes: null, list: [], selected: {}, wsExpanded: {}, accounts: [], batchMode: false, manualCopyPending: false, autoCopy: null, autoCopyAll: false, rehomeEnabled: false, rehomeBusy: false, autoCopyAllBusy: false, autoSyncAutomations: false, autoSyncAutomationsBusy: false, autoCopyJob: null, autoCopyPollTimer: null };
     function isTaskSessionRecordUI(s) {
       // 任务（未选择项目/一次性）会话：以官方 is_playground=1 为准。
       // 普通工作区也用 WorkBuddy\\YYYY-MM-DD-HH-MM-SS 命名，仅凭 cwd 无法区分。
@@ -10692,7 +10695,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!listEl) return;
       var silent = !!(options && options.silent);
       if (silent && (!canRefreshSessions() || sessionsState.loading)) return;
-      var snapshot = silent ? JSON.stringify([sessionsState.list, sessionsState.totalBytes, sessionsState.autoCopy, sessionsState.rehomeEnabled]) : null;
+      var snapshot = silent ? JSON.stringify([sessionsState.list, sessionsState.totalBytes, sessionsState.autoCopy, sessionsState.rehomeEnabled, sessionsState.autoCopyAll]) : null;
       var serial = sessionsState.readSerial = (sessionsState.readSerial || 0) + 1;
       sessionsState.loading = true;
       if (!silent) listEl.innerHTML = '<div class="wbs-empty">加载中…</div>';
@@ -10702,17 +10705,20 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return api(url).then(function (d) {
         if (!alive || serial !== sessionsState.readSerial || (silent && !canRefreshSessions())) return;
         // A local rule toggle may finish before this older read returns.
-        if (silent && snapshot !== JSON.stringify([sessionsState.list, sessionsState.totalBytes, sessionsState.autoCopy, sessionsState.rehomeEnabled])) return;
+        if (silent && snapshot !== JSON.stringify([sessionsState.list, sessionsState.totalBytes, sessionsState.autoCopy, sessionsState.rehomeEnabled, sessionsState.autoCopyAll])) return;
         var nextList = (d && d.sessions) || [];
         var nextAutoCopy = (d && d.autoCopy) || null;
-        if (silent && snapshot === JSON.stringify([nextList, d && d.totalBytes, nextAutoCopy, !!(d && d.rehomeEnabled)])) return;
+        if (silent && snapshot === JSON.stringify([nextList, d && d.totalBytes, nextAutoCopy, !!(d && d.rehomeEnabled), !!(d && d.autoCopyAll)])) return;
         // Capture at response time so scrolling during the request is retained.
         var listScroll = listEl.scrollTop, bodyScroll = body.scrollTop;
         // 任务会话（is_playground=1）保留在列表中，由渲染层归入「任务」分组展示与操作。
         sessionsState.list = nextList;
         sessionsState.totalBytes = d && d.totalBytes;
         sessionsState.autoCopy = nextAutoCopy;
-        sessionsState.rehomeEnabled = !!(d && d.rehomeEnabled);
+        // 上游用 autoCopyAll、fork 用 rehomeEnabled 指同一件事（切号接管会话归属）。
+        // 两个字段都接受，写回时也一起写，免得版本之间来回切换时状态被清空。
+        sessionsState.rehomeEnabled = !!(d && d.rehomeEnabled) || !!(d && d.autoCopyAll);
+        sessionsState.autoCopyAll = sessionsState.rehomeEnabled;
         if (!silent) {
           sessionsState.selected = {};
           sessionsState.wsExpanded = {};
@@ -10771,7 +10777,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3l4 4-4 4"/><path d="M20 7H8"/><path d="M8 21l-4-4 4-4"/><path d="M4 17h12"/></svg></button>';
       }
       function autoCopyButton(kind, key, uid, enabled, inherited) {
-        if (sessionsState.rehomeEnabled || !canEditAutoCopy(uid)) return '';
+        if (sessionsState.autoCopyAll || !canEditAutoCopy(uid)) return '';
         var title = inherited ? '随空间自动同步' : (enabled ? '取消自动同步' : '切换账号时自动同步');
         var disabled = inherited ? ' disabled' : '';
         return '<button class="wbs-sess-auto' + (enabled ? ' active' : '') + (inherited ? ' inherited' : '') + '" type="button" data-auto-kind="' + kind + '" data-auto-key="' + escAttr(key) + '" data-auto-uid="' + escAttr(uid) + '" aria-label="' + escAttr(title) + '" title="' + escAttr(title) + '" aria-pressed="' + (enabled ? 'true' : 'false') + '"' + disabled + '><span class="wbs-sess-auto-label">自动同步</span><span class="wbs-sess-auto-switch' + (enabled ? ' on' : '') + '" aria-hidden="true"><span></span></span></button>';
@@ -10859,7 +10865,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       bindSessEvents(listEl);
     }
     function activeAutoCopyCount() {
-      if (sessionsState.rehomeEnabled) return filteredSessions().length;
+      if (sessionsState.rehomeEnabled || sessionsState.autoCopyAll) return filteredSessions().length;
       return filteredSessions().filter(function (s) {
         return !!s.autoCopySession || !!s.autoCopyWorkspace;
       }).length;
@@ -10902,20 +10908,27 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         toast('同步定时任务设置失败: ' + (e.message || e), true, root);
       });
     }
-    function updateRehomeButton() {
+    // 上游把同一开关叫 autoCopyAll（updateAutoCopyAllButton / toggleAutoCopyAll），
+    // fork 叫 rehomeEnabled（切号接管会话归属）。两个字段双写恒同步，
+    // 两个名字都保留真实现：上游测试按 [updateAutoCopyAllButton → toggleAutoCopyAll)
+    // 切片，真实 disabled 逻辑必须落在这一段里。
+    function updateAutoCopyAllButton() {
       if (!sessionsPane) return;
       var button = sessionsPane.querySelector('#wbs-sess-auto-all');
       if (!button) return;
-      var enabled = !!sessionsState.rehomeEnabled;
-      button.disabled = !!sessionsState.batchMode || !!sessionsState.rehomeBusy;
+      var enabled = !!sessionsState.autoCopyAll || !!sessionsState.rehomeEnabled;
+      button.disabled = !!sessionsState.batchMode || !!sessionsState.rehomeBusy || !!sessionsState.autoCopyAllBusy;
       button.classList.toggle('active', enabled);
       button.setAttribute('aria-checked', enabled ? 'true' : 'false');
     }
+    function toggleAutoCopyAll(enabled) { return toggleRehome(enabled); }
+    function updateRehomeButton() { return updateAutoCopyAllButton(); }
     function toggleRehome(enabled) {
       var button = sessionsPane && sessionsPane.querySelector('#wbs-sess-auto-all');
       if (!button || button.disabled) return;
       var previous = !!sessionsState.rehomeEnabled;
       sessionsState.rehomeEnabled = !!enabled;
+      sessionsState.autoCopyAll = !!enabled;
       sessionsState.rehomeBusy = true;
       updateRehomeButton();
       api('/api/rehome/config', {
@@ -11112,7 +11125,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       sessionsPane.querySelectorAll('.wbs-sess-filters button,.wbs-sess-filters select,#wbs-sess-batch,#wbs-sess-import').forEach(function (control) {
         control.disabled = !!on;
       });
-      if (typeof updateRehomeButton === 'function') updateRehomeButton();
+      updateAutoCopyAllButton();
       if (bar) bar.style.display = on ? 'flex' : 'none';
     }
 

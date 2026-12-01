@@ -13,6 +13,9 @@ async function query(range, sizes, workspace = {}) {
     getAutoCopyRules: () => ({ sessionIds: [], workspaces: [], allLineages: {} }), canonicalWorkspace: String,
     dedupeAutoCopySessionRows: rows => rows,
     sessionSync: { readSessionSizes: async () => new Map(sizes) }, json: (_, status, body) => { assert.equal(status, 200); return body; },
+    // fork 的 /api/sessions 还带接管模式状态（getRehomeRunner），切片里直接调用，
+    // mock 必须提供，否则 4 条用例全部掉进 500 分支。
+    getRehomeRunner: () => ({ readConfig: () => ({ enabled: false }) }),
     ...workspace,
   });
   const start = source.indexOf("  if (req.method === 'GET' && p === '/api/sessions')");
