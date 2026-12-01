@@ -111,6 +111,26 @@ test('lifecycle entry matching rejects unexpected trailing arguments', () => {
   );
 });
 
+test('daemon entry tolerates only the fork instance-id argument', () => {
+  const node = 'C:\\Node\\node.exe';
+  const script = 'C:\\WorkDaddy\\scripts\\daemon.js';
+  const commandLine = `"${node}" --experimental-sqlite "${script}"`;
+  const row = (ProcessId, args) => withNativeArguments(
+    { ProcessId, Name: 'node.exe', ExecutablePath: node, CommandLine: commandLine }, args
+  );
+  const instanceId = '0123456789abcdef0123456789abcdef';
+  const rows = [
+    row(801, [node, '--experimental-sqlite', script]),
+    row(802, [node, '--experimental-sqlite', script, `--workdaddy-instance-id=${instanceId}`]),
+    row(803, [node, '--experimental-sqlite', script, '--workdaddy-instance-id=NOT_HEX']),
+    row(804, [node, '--experimental-sqlite', script, `--workdaddy-instance-id=${instanceId}`, '--other']),
+  ];
+  assert.deepEqual(
+    boundary.filterVerifiedNodeProcesses(node, script, rows, resolveWindows).map((row) => row.ProcessId),
+    [801, 802]
+  );
+});
+
 test('launcher enumerates exact lifecycle entries and never kills process trees', () => {
   assert.doesNotMatch(launcherSource, /taskkill[^\r\n]*['"]\/T['"]/i);
   assert.doesNotMatch(launcherSource, /includeTree/);

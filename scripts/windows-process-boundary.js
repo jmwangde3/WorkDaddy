@@ -483,7 +483,12 @@ function filterVerifiedNodeProcesses(expectedNode, expectedScript, processes, re
     if (entry && path.win32.isAbsolute(entry)) {
       try { scriptMatch = sameWindowsFilePath(resolveWindowsCommandToken(entry, realpath), script); } catch (_) {}
     }
-    if (scriptMatch && args.length === entryIndex + 1) {
+    // 本 fork 的 watchdog 会给 daemon 追加 --workdaddy-instance-id=<32 位 hex>，
+    // 上游 win-launcher 的校验只允许「脚本后无参数」，两者混用会把正常 daemon
+    // 判成身份不符。只额外放行这一个固定形态的参数。
+    const instanceArgAllowed = args.length === entryIndex + 2 &&
+      /^--workdaddy-instance-id=[0-9a-f]{32}$/.test(args[entryIndex + 1]);
+    if (scriptMatch && (args.length === entryIndex + 1 || instanceArgAllowed)) {
       verified.push({ ...process, ExecutablePath: executable });
     }
   }
