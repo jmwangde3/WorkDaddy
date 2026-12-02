@@ -156,7 +156,9 @@ try {
   }
 
   New-Item -ItemType Directory -Force -Path $AppDir | Out-Null
-  & robocopy $srcRoot $AppDir /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
+  # /MIR 会删掉包外文件；workbuddy-exe.json 是本机私有配置（指向不在默认目录的
+  # WorkBuddy.exe），被删后 wd-compat 取钥失败，昵称/积分/今日用量会全部读不到。
+  & robocopy $srcRoot $AppDir /MIR /XF workbuddy-exe.json /NFL /NDL /NJH /NJS /NP | Out-Null
   $rc = $LASTEXITCODE
   Write-ApplyLog "robocopy code=$rc"
   if ($rc -ge 8) { throw "robocopy 复制失败 (code=$rc)" }
