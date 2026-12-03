@@ -86,9 +86,16 @@ if (Test-Path -LiteralPath $statePath) {
 if (Test-Path -LiteralPath $installReport) { Remove-Item -LiteralPath $installReport -Force -ErrorAction SilentlyContinue }
 
 [Console]::WriteLine('--- 静默安装 ---')
-$installArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-')
+$setupLog = Join-Path ([IO.Path]::GetTempPath()) ('workdaddy-setup-' + [guid]::NewGuid() + '.log')
+$installArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', ('/LOG="{0}"' -f $setupLog))
 $p = Start-Process -FilePath $SetupExe -ArgumentList $installArgs -Wait -PassThru
 $report.install.exitCode = [int]$p.ExitCode
+if (Test-Path -LiteralPath $setupLog) {
+    if ($p.ExitCode -ne 0) {
+        Get-Content -LiteralPath $setupLog -Tail 35 | ForEach-Object { [Console]::Error.WriteLine($_) }
+    }
+    Remove-Item -LiteralPath $setupLog -ErrorAction SilentlyContinue
+}
 
 # 失败时的取证：Setup 的退出码只说明「失败」，说明不了「哪一步失败」。
 # 安装器自己写的报告 + 阶段痕迹 + 安装目录的文件数，三个一起看才够定位。

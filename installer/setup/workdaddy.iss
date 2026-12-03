@@ -97,6 +97,7 @@ procedure FailInstall(const Msg: String; Code: Integer);
 begin
   // 存下来给 GetCustomSetupExitCode 用；码值限制在 1..255，
   // 免得和 Windows 的退出码约定混淆。
+  Log(Msg);
   InstallFailed := True;
   InstallFailCode := Code;
   if InstallFailCode < 1 then InstallFailCode := 1;
