@@ -41,6 +41,7 @@ OutputDir={#OutDir}
 OutputBaseFilename=WorkDaddy-{#AppVersion}-setup
 Compression=lzma2/max
 SolidCompression=yes
+ArchiveExtraction=full
 WizardStyle=modern
 ; 数据在 %APPDATA%\WorkDaddy，卸载默认保留
 UninstallDisplayName={#AppName} {#AppVersion}
@@ -117,7 +118,7 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Code: Integer;
-  SetupDir, PayloadDir, ZipPath, AppDir, DataDir, Args: String;
+  SetupDir, PayloadDir, ZipPath, InstallScript, AppDir, DataDir, Args: String;
 begin
   if CurStep <> ssPostInstall then
     Exit;
@@ -130,23 +131,23 @@ begin
 
   // ---- Step 1：解包 ----
   SetStatusText('正在解包...');
-  Args := '-NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath '''
-        + ZipPath + ''' -DestinationPath ''' + PayloadDir + ''' -Force"';
-  if not Exec('powershell.exe', Args, SetupDir, SW_HIDE, ewWaitUntilTerminated, Code) then
-  begin
-    FailInstall('无法启动解包步骤（powershell.exe 调用失败）', 1);
+  try
+    ExtractArchive(ZipPath, PayloadDir, '', True, nil);
+  except
+    FailInstall('解包失败：' + GetExceptionMessage, 1);
     Exit;
   end;
-  if Code <> 0 then
+  InstallScript := PayloadDir + '\installer\install-workdaddy.ps1';
+  if not FileExists(InstallScript) then
   begin
-    FailInstall('解包失败：powershell 返回 ' + IntToStr(Code), Code);
+    FailInstall('解包后找不到安装脚本：' + InstallScript, 1);
     Exit;
   end;
 
   // ---- Step 2：走测试过的安装器 ----
   // -Json / -Trace 都落在数据目录：Setup 退出时不会删它，失败后还能查。
   SetStatusText('正在安装 WorkDaddy...');
-  Args := '-NoProfile -ExecutionPolicy Bypass -File "' + PayloadDir + '\installer\install-workdaddy.ps1"'
+  Args := '-NoProfile -ExecutionPolicy Bypass -File "' + InstallScript + '"'
         + ' -SourceDir "' + PayloadDir + '"'
         + ' -AppDir "' + AppDir + '"'
         + ' -DataDir "' + DataDir + '"'
