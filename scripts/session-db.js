@@ -407,10 +407,15 @@ async function takeNativeSessionSnapshot(source, destination) {
   const { DatabaseSync, backup } = require('node:sqlite');
   const reader = new DatabaseSync(source, { readOnly: true });
   try {
-    // Pin the read transaction so client writes cannot restart the backup.
-    reader.exec('BEGIN');
-    reader.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
-    await backup(reader, destination);
+    if (typeof backup === 'function') {
+      // Pin the read transaction so client writes cannot restart the backup.
+      reader.exec('BEGIN');
+      reader.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
+      await backup(reader, destination);
+    } else {
+      // Node 22.14 has DatabaseSync but does not export sqlite.backup.
+      reader.prepare('VACUUM INTO ?').run(destination);
+    }
   } finally { reader.close(); }
   const snapshot = new DatabaseSync(destination);
   try {
@@ -487,7 +492,7 @@ function createSessionDb(options = {}) {
     const source = await checkedDbPath();
     return saveSessionDeleteBackup(dataDir, profileId, count, async (stagedFile, staging) => {
       const timeoutMs = SESSION_DELETE_BACKUP_TIMEOUT_MS;
-      if (sqliteModule && typeof sqliteModule.backup === 'function') {
+      if (sqliteModule && typeof sqliteModule.DatabaseSync === 'function') {
         // A hung SQLite backup can be stopped without blocking the daemon or
         // leaving a native worker writing to the staged file after cleanup.
         const script = '(' + takeNativeSessionSnapshot.toString() + ')(...process.argv.slice(1))' +
